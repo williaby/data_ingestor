@@ -67,7 +67,7 @@ format: ## Format code
 	$(UV) run ruff check --fix .
 
 security: ## Run security checks
-	$(UV) run safety check
+	$(UV) run pip-audit --skip-editable
 	$(UV) run bandit -r src
 
 dev: ## Build the CLI image and print its usage (see docker-compose.yml)
