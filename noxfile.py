@@ -282,7 +282,7 @@ def security(session):
     session.run("uv", "sync", "--frozen", "--active", external=True)
 
     # Check for known vulnerabilities
-    session.run("safety", "check", "--json")
+    session.run("pip-audit", "--skip-editable")
 
     # Run bandit for code security issues
     session.run("bandit", "-r", "src", "-ll")
