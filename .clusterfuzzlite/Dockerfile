@@ -5,7 +5,7 @@
 # builds this file from the repository root, then runs build.sh inside it to
 # compile the Atheris harnesses in fuzz/. The base image provides Python 3.11,
 # which Atheris requires (it does not support 3.12 or later).
-FROM gcr.io/oss-fuzz-base/base-builder-python@sha256:30ece0bc85d3fb059d89931e509c5e3b367434de2fa69a23d83eed61e44fe6f6
+FROM gcr.io/oss-fuzz-base/base-builder-python@sha256:62215c08c04ea0ecbcde2fce8ec7f841953914a6213d7c424613d94352f06195
 
 # The build runs as root because the action mounts host directories at /out and
 # /work and the OSS-Fuzz compile step installs packages system-wide; this image
