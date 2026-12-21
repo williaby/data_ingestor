@@ -35,7 +35,7 @@ permissions:
 jobs:
   compatibility:
     name: Python Compatibility Matrix
-    uses: ByronWilliamsCPA/.github/.github/workflows/python-compatibility.yml@ed8f9e5f729c9093656b2c618b070782b2bd6736  # main
+    uses: ByronWilliamsCPA/.github/.github/workflows/python-compatibility.yml@daee6ae560d8c22fa0bb45837b313e56f77e1532  # main
     with:
       # Matches the project's requires-python (>=3.11,<3.13); 3.10/3.13 are unsupported by native deps
       python-versions: '["3.11", "3.12"]'
