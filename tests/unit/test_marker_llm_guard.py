@@ -82,6 +82,33 @@ def test_each_exception_list_keeps_its_own_entries(
     assert os.environ["NO_PROXY"] == f"{uppercase},127.0.0.1"
 
 
+def test_an_empty_list_takes_the_exceptions_of_the_other(monkeypatch: pytest.MonkeyPatch) -> None:
+    """requests reads NO_PROXY while no_proxy is empty, so filling no_proxy must not drop them."""
+    monkeypatch.setenv("no_proxy", "")
+    monkeypatch.setenv("NO_PROXY", "internal.example.test,::1/128")
+
+    require_local_llm_endpoint(LOCAL)
+
+    with httpx.Client():
+        pass
+    assert os.environ["no_proxy"] == "internal.example.test,127.0.0.1"
+
+
+def test_proxies_of_the_system_settings_stay_in_use(monkeypatch: pytest.MonkeyPatch) -> None:
+    """macOS and Windows settings are ignored once any proxy variable, no_proxy included, is set."""
+    system = {"http": "http://proxy.example.test:3128", "https": "http://proxy.example.test:3128"}
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: dict(system))
+    for name in [name for name in os.environ if name.lower().endswith("_proxy")]:
+        monkeypatch.delenv(name)
+
+    require_local_llm_endpoint(LOCAL)
+
+    environment = urllib.request.getproxies_environment()
+    assert {scheme: environment[scheme] for scheme in system} == system
+    assert urllib.request.proxy_bypass_environment("127.0.0.1")
+    assert not urllib.request.proxy_bypass_environment("elsewhere.example.test")
+
+
 @pytest.mark.parametrize("variable", ["HTTP_PROXY", "http_proxy", "ALL_PROXY"])
 def test_a_proxy_in_the_environment_does_not_get_the_requests(monkeypatch: pytest.MonkeyPatch, variable: str) -> None:
     """HTTP clients send even loopback requests to a configured proxy, which may be another machine."""
@@ -135,6 +162,8 @@ def test_loopback_urls_are_accepted(url: str) -> None:
         "http://user@127.0.0.1:8081/v1",
         "http://[::1%lo]:8081/v1",
         " http://127.0.0.1:8081/v1",
+        "http://[::FFFF:127.0.0.1]:8081/v1",  # the proxy exception can miss it
+        "http://[::ffff:7f00:1]:8081/v1",
         "http://127.0.0.1:8081/v1\n",
     ],
 )

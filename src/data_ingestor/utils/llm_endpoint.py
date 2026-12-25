@@ -2,6 +2,7 @@
 
 import ipaddress
 import os
+import urllib.request
 from urllib.parse import urlparse
 
 from data_ingestor.core.exceptions import ConfigurationError
@@ -27,9 +28,24 @@ def is_loopback_url(url: str | None) -> bool:
     if host == "localhost":
         return True
     try:
-        return ipaddress.ip_address(host).is_loopback
+        address = ipaddress.ip_address(host)
     except ValueError:
         return False
+    # An IPv4-mapped address is loopback to some Python releases only, and httpx compares it as written,
+    # so the proxy exception for it can miss
+    return address.is_loopback and getattr(address, "ipv4_mapped", None) is None
+
+
+def _keep_system_proxies() -> None:
+    """Copy the proxies of the system settings (macOS, Windows) into the environment.
+
+    Those settings are read only while the environment has no proxy variable at all, so adding
+    ``no_proxy`` alone would switch them off for every client in the process.
+    """
+    if not urllib.request.getproxies_environment():
+        for scheme, url in urllib.request.getproxies().items():
+            if scheme in ("http", "https"):
+                os.environ[f"{scheme}_proxy"] = url
 
 
 def _reach_directly(host: str) -> None:
@@ -38,13 +54,15 @@ def _reach_directly(host: str) -> None:
     # #CRITICAL: Privacy: HTTP clients send even loopback requests to a proxy named in the environment
     # #VERIFY: tests/unit/test_marker_llm_guard.py::test_a_proxy_in_the_environment_does_not_get_the_requests
     """
-    # Each list keeps its own entries, because an entry httpx cannot parse, such as an IPv6 range, breaks
-    # every client once it is in the list httpx reads. A list that is not set starts from the other one, since
-    # clients read that one then.
+    _keep_system_proxies()
+    # Each list keeps its own entries. An empty or unset one starts from the other, since requests reads that
+    # one then, but without the IPv6 ranges and bracketed addresses that break every httpx client.
     held = {name: os.environ.get(name) for name in ("no_proxy", "NO_PROXY")}
     for name, other in (("no_proxy", "NO_PROXY"), ("NO_PROXY", "no_proxy")):
-        value = held[name] if held[name] is not None else held[other]
-        entries = dict.fromkeys(filter(None, (entry.strip() for entry in (value or "").split(","))))
+        value = held[name] or held[other] or ""
+        entries = dict.fromkeys(filter(None, (entry.strip() for entry in value.split(","))))
+        if not held[name]:
+            entries = {entry: None for entry in entries if "[" not in entry and not (":" in entry and "/" in entry)}
         # "*" already covers every host, and urllib reads it that way only while it stands alone
         os.environ[name] = "*" if "*" in entries else ",".join({**entries, host: None})
 
