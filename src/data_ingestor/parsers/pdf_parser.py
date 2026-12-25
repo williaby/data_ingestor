@@ -148,9 +148,12 @@ def _kept_letters(found: list[DocumentElement], layer: str) -> str:
         if element.element_type != ElementType.TABLE:
             parts.append(_letters(element.content))
             continue
-        for letters in map(_letters, element.content.split("|")):
+        for cell in element.content.split("|"):
+            letters = _letters(cell)
+            # Line by line: a wrapped cell's lines need not follow each other in the text layer
+            held = min((layer.count(line) for line in map(_letters, cell.split("<br>")) if line), default=0)
             cells[letters] += 1
-            if cells[letters] <= max(layer.count(letters), 1):
+            if cells[letters] <= max(held, 1):
                 parts.append(letters)
     return "".join(parts)
 

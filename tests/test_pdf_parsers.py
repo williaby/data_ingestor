@@ -1436,6 +1436,29 @@ class TestPyMuPDF4LLMKeepsTextLayer:
         assert [e.content for e in result.elements[1:]] == [label]
         assert result.metadata["pages_from_text_layer"] == [1]
 
+    def test_equal_wrapped_cells_drawn_line_by_line_are_not_counted_as_left_out(self, tmp_path: Path) -> None:
+        """Lines drawn across the columns part a wrapped cell in the text layer, though nothing is missing."""
+        pdf_path = tmp_path / "wrapped.pdf"
+        columns, rows = [72, 220, 370], [100, 122, 160]
+        with fitz.open() as pdf:
+            page = pdf.new_page()
+            for y in rows:
+                page.draw_line((columns[0], y), (columns[-1], y))
+            for x in columns:
+                page.draw_line((x, rows[0]), (x, rows[-1]))
+            for c, heading in enumerate(["Federal", "State"]):
+                page.insert_text((columns[c] + 4, rows[0] + 15), heading)
+            for offset, words in [(15, "Not"), (30, "applicable")]:
+                for c in range(2):
+                    page.insert_text((columns[c] + 4, rows[1] + offset), words)
+            pdf.save(pdf_path)
+
+        result = PyMuPDF4LLMParser().parse(Document(source_path=str(pdf_path), format=DocumentFormat.PDF))
+
+        assert result.elements[0].content.count("Not<br>applicable") == 2
+        assert len(result.elements) == 1
+        assert result.warnings == []
+
     def test_a_link_target_is_not_read_as_part_of_the_line(self, tmp_path: Path) -> None:
         """A link's target is written inside the line, which must not make the line look left out."""
         pdf_path = tmp_path / "link.pdf"
