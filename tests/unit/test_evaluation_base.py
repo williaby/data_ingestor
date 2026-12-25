@@ -125,7 +125,7 @@ class TestBaseEvaluator:
 
         assert len(results) == 2
         assert all(r.success for r in results)
-        assert all(r.processing_time > 0 for r in results)
+        assert all(r.evaluation_time > 0 for r in results)
 
     def test_evaluate_batch_with_failures(self, evaluator, sample_document):
         """Test batch evaluation with some failures."""
@@ -186,6 +186,23 @@ class TestBaseEvaluator:
         # Check min/max metrics
         assert aggregated.min_metrics["cer"] == 0.05
         assert aggregated.max_metrics["cer"] == 0.10
+
+    def test_average_parse_time_ignores_failed_documents(self, evaluator):
+        """A failure has no parse time; counting it as 0 s made a failing parser look faster."""
+        results = [
+            EvaluationResult(document_id="ok", dataset="test", processing_time=2.0),
+            EvaluationResult(document_id="bad", dataset="test", success=False, error="boom"),
+        ]
+
+        aggregated = evaluator.aggregate_results(results)
+
+        assert aggregated.avg_processing_time == 2.0
+
+    def test_no_average_when_every_document_failed(self, evaluator):
+        """Nothing was timed, so there is no average rather than 0 s."""
+        results = [EvaluationResult(document_id="bad", dataset="test", success=False, error="boom")]
+
+        assert evaluator.aggregate_results(results).avg_processing_time is None
 
     def test_aggregate_results_mixed(self, evaluator):
         """Test aggregating with mixed success/failure."""

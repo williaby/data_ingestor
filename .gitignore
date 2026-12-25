@@ -233,7 +233,8 @@ scripts/*
 # Benchmarking & Testing (Phase 1.5)
 # =================================
 # Benchmark datasets (large files, downloaded separately)
-data/benchmarks/
+data/benchmarks/*
+!data/benchmarks/config.example.yaml
 data/readoc/
 data/doclaynet/
 data/pubtables/

@@ -6,12 +6,12 @@ from pathlib import Path
 import pytest
 
 from data_ingestor.evaluation.doclaynet_evaluator import DocLayNetEvaluator
-from data_ingestor.evaluation.metrics.layout_metrics import calculate_map
+from data_ingestor.evaluation.metrics.layout_metrics import calculate_layout_f1
 from data_ingestor.evaluation.metrics.structure_metrics import (
     calculate_reading_order_f1,
     calculate_section_f1,
 )
-from data_ingestor.evaluation.metrics.text_metrics import calculate_bleu, calculate_cer, calculate_chrf
+from data_ingestor.evaluation.metrics.text_metrics import calculate_cer
 
 
 @pytest.mark.integration
@@ -99,7 +99,7 @@ class TestLayoutMetrics:
         ]
 
         # Calculate mAP
-        map_score = calculate_map(predicted, ground_truth, iou_threshold=0.5)
+        map_score = calculate_layout_f1(predicted, ground_truth, iou_threshold=0.5)
 
         # Verify score is in valid range
         assert 0.0 <= map_score <= 1.0
@@ -115,7 +115,7 @@ class TestLayoutMetrics:
             {"class": "text", "bbox": [200, 200, 100, 100]},
         ]
 
-        map_score = calculate_map(predicted, ground_truth)
+        map_score = calculate_layout_f1(predicted, ground_truth)
         # No overlap should result in low score
         assert map_score < 0.5
 
@@ -130,7 +130,7 @@ class TestLayoutMetrics:
             {"class": "table", "bbox": [10, 70, 200, 100]},
         ]
 
-        map_score = calculate_map(predicted, ground_truth)
+        map_score = calculate_layout_f1(predicted, ground_truth)
         assert 0.0 <= map_score <= 1.0
         assert map_score > 0.8  # Should be high for good predictions
 
@@ -159,28 +159,6 @@ class TestTextMetrics:
         # Should have non-zero error
         assert cer > 0.0
         assert cer < 1.0  # Not completely wrong
-
-    def test_bleu_score_calculation(self) -> None:
-        """Test BLEU score with sample texts."""
-        reference = "The quick brown fox jumps over the lazy dog"
-        hypothesis = "The quick brown fox jumps over the lazy dog"
-
-        bleu = calculate_bleu(hypothesis, reference)
-
-        # Perfect match should have high BLEU
-        assert 0.0 <= bleu <= 1.0
-        assert bleu > 0.9
-
-    def test_chrf_score_calculation(self) -> None:
-        """Test chrF score calculation."""
-        reference = "Natural language processing is important"
-        hypothesis = "Natural language processing is important"
-
-        chrf = calculate_chrf(hypothesis, reference)
-
-        # Perfect match should have chrF close to 1
-        assert 0.0 <= chrf <= 1.0
-        assert chrf > 0.9
 
     def test_text_metrics_with_validation_data(
         self,
@@ -256,12 +234,8 @@ class TestEvaluationEdgeCases:
         cer = calculate_cer("", "")
         assert cer == 0.0 or cer is not None
 
-    @pytest.mark.slow
     def test_metrics_with_very_long_text(self) -> None:
-        """Test metrics with large text inputs (10K words, ~50KB).
-
-        Marked as slow due to high memory usage in parallel execution.
-        """
+        """Test metrics with large text inputs (10K words, ~50KB)."""
         long_text = "word " * 10000
         cer = calculate_cer(long_text, long_text)
 
@@ -275,7 +249,7 @@ class TestEvaluationEdgeCases:
             {"class": "text", "bbox": [10, 10, 100, 50]},
         ]
 
-        map_score = calculate_map(predicted, ground_truth)
+        map_score = calculate_layout_f1(predicted, ground_truth)
 
         # No predictions should result in score of 0
         assert map_score == 0.0
@@ -287,18 +261,10 @@ class TestEvaluationEdgeCases:
         ]
         ground_truth = []
 
-        map_score = calculate_map(predicted, ground_truth)
+        map_score = calculate_layout_f1(predicted, ground_truth)
 
         # Should handle empty ground truth
         assert 0.0 <= map_score <= 1.0
-
-    def test_bleu_with_mismatched_length(self) -> None:
-        """Test BLEU with different length texts."""
-        reference = "The quick brown fox"
-        hypothesis = "The quick brown"
-
-        bleu = calculate_bleu(hypothesis, reference)
-        assert 0.0 <= bleu <= 1.0
 
     def test_cer_with_unicode(self) -> None:
         """Test CER with Unicode characters."""

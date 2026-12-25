@@ -1,10 +1,11 @@
 """
 DocLayNet dataset evaluator.
 
-Evaluates layout detection and reading order across 11 document element classes.
+Evaluates layout detection across 11 document element classes, and reading order when the
+annotations carry one (DocLayNet's own do not).
 
 Metrics:
-- mAP: mean Average Precision across 11 layout classes
+- Layout F1: per-class F1 at IoU 0.5, averaged over classes
 - Reading Order F1: Sequence correctness
 - Kendall tau: Rank correlation for element ordering
 """
@@ -13,13 +14,16 @@ import json
 import logging
 from pathlib import Path
 
-from data_ingestor.core.models import Document
+import pymupdf
+
+from data_ingestor.core.models import Document, ElementType
 from data_ingestor.evaluation.base import BaseEvaluator
 from data_ingestor.evaluation.metrics import (
     calculate_kendall_tau,
-    calculate_map,
+    calculate_layout_f1,
     calculate_reading_order_f1,
 )
+from data_ingestor.evaluation.metrics.layout_metrics import _calculate_iou
 from data_ingestor.evaluation.models import EvaluationResult, MetricScore, MetricType
 
 logger = logging.getLogger(__name__)
@@ -28,20 +32,29 @@ logger = logging.getLogger(__name__)
 # #CRITICAL: This mapping must cover all element types produced by parsers
 # #VERIFY: All 11 DocLayNet categories are represented
 ELEMENT_TYPE_TO_COCO = {
-    "narrative_text": "Text",
-    "text": "Text",
-    "list_item": "List-item",
-    "table": "Table",
-    "title": "Title",
-    "section_header": "Section-header",
-    "caption": "Caption",
-    "footnote": "Footnote",
-    "formula": "Formula",
-    "page_header": "Page-header",
-    "page_footer": "Page-footer",
-    "picture": "Picture",
-    "image": "Picture",
+    ElementType.PARAGRAPH: "Text",
+    ElementType.NARRATIVE_TEXT: "Text",
+    ElementType.LIST: "List-item",
+    ElementType.LIST_ITEM: "List-item",
+    ElementType.TABLE: "Table",
+    ElementType.TITLE: "Title",
+    ElementType.HEADING: "Section-header",
+    ElementType.CAPTION: "Caption",
+    ElementType.FIGURE_CAPTION: "Caption",
+    ElementType.FOOTNOTE: "Footnote",
+    ElementType.FORMULA: "Formula",
+    ElementType.HEADER: "Page-header",
+    ElementType.FOOTER: "Page-footer",
+    ElementType.IMAGE: "Picture",
 }
+
+
+# DocLayNet's annotation files, one per split.
+SPLITS = ("train", "val", "test")
+
+# Parsers that report where their text is. For them a page with nothing extracted is a miss,
+# while for the others layout is simply not measured.
+PARSERS_WITH_BOXES = frozenset({"PyMuPDFParser"})
 
 
 class DocLayNetEvaluator(BaseEvaluator):
@@ -60,20 +73,22 @@ class DocLayNetEvaluator(BaseEvaluator):
     6. Page-header
     """
 
-    def __init__(self, ground_truth_dir: Path) -> None:
+    def __init__(self, ground_truth_dir: Path, coco_dir: Path | None = None) -> None:
         """
         Initialize DocLayNet evaluator.
 
         Args:
             ground_truth_dir: Path to DocLayNet ground truth annotations (JSON)
+            coco_dir: Directory holding train.json, val.json and test.json
+                (default: ground_truth_dir/coco)
         """
         super().__init__("doclaynet", ground_truth_dir)
 
         # Cache for COCO JSON data (loaded once for efficiency)
-        # #ASSUME: COCO files are in ground_truth_dir/coco/
+        # #ASSUME: COCO files are in coco_dir
         # #VERIFY: All three splits (train, val, test) are available
         self._coco_data = {}
-        self._coco_dir = self.ground_truth_dir / "coco"
+        self._coco_dir = Path(coco_dir) if coco_dir else self.ground_truth_dir / "coco"
 
         if not self._coco_dir.exists():
             logger.warning(f"COCO directory not found: {self._coco_dir}")
@@ -110,20 +125,23 @@ class DocLayNetEvaluator(BaseEvaluator):
             if not gt_layout:
                 raise ValueError("Ground truth layout annotations missing")
 
-            # Convert document elements to layout boxes
+            # Convert document elements to layout boxes, in the annotated image's pixels
             pred_boxes = self._elements_to_boxes(predicted)
-            gt_boxes = self._annotations_to_boxes(gt_layout)
-
-            # Calculate mAP for layout detection (only if parser provides bounding boxes)
-            # #ASSUME: Parsers without layout detection don't provide bounding boxes
-            # #VERIFY: PyMuPDF/PyMuPDF4LLM will have 0 predicted boxes
             if pred_boxes:
-                map_score = calculate_map(pred_boxes, gt_boxes, iou_threshold=0.5)
+                pred_boxes = self._to_image_space(pred_boxes, predicted, gt_layout)
+            gt_boxes = self._annotations_to_boxes(gt_layout)
+            locates_text = bool(pred_boxes) or (not predicted.elements and predicted.parser_used in PARSERS_WITH_BOXES)
+
+            # Calculate layout detection F1 (only if parser provides bounding boxes)
+            # #ASSUME: Parsers without layout detection don't provide bounding boxes
+            # #VERIFY: PyMuPDF4LLM will have 0 predicted boxes
+            if locates_text:
+                layout_f1 = calculate_layout_f1(pred_boxes, gt_boxes, iou_threshold=0.5)
 
                 result.metrics.append(
                     MetricScore(
-                        name=MetricType.MAP,
-                        value=map_score,
+                        name=MetricType.LAYOUT_F1,
+                        value=layout_f1,
                         metadata={
                             "iou_threshold": 0.5,
                             "pred_boxes": len(pred_boxes),
@@ -133,62 +151,56 @@ class DocLayNetEvaluator(BaseEvaluator):
                 )
             else:
                 logger.info(
-                    f"Skipping mAP calculation for {doc_id}: Parser does not provide bounding boxes",
+                    f"Skipping layout F1 for {doc_id}: Parser does not provide bounding boxes",
                 )
 
-            # Calculate reading order metrics using bbox matching
-            # Match predicted elements to ground truth annotations via IoU
-            element_to_annotation_map = self._match_elements_to_annotations(
-                predicted,
-                gt_layout,
-                iou_threshold=0.3,
-            )
-
-            # Extract reading orders (use matched IDs for predicted elements)
-            pred_order = self._extract_reading_order(predicted, element_to_annotation_map)
+            # Reading order needs a parser that locates its text and an annotated order.
             gt_order = self._extract_ground_truth_order(gt_layout)
 
-            if pred_order and gt_order:
-                reading_order_f1 = calculate_reading_order_f1(
-                    pred_order,
-                    gt_order,
+            if locates_text and gt_order:
+                pred_order = self._predicted_order(pred_boxes, gt_boxes, iou_threshold=0.3)
+                result.metrics.append(
+                    MetricScore(
+                        name=MetricType.READING_ORDER_F1,
+                        value=calculate_reading_order_f1(pred_order, gt_order),
+                        metadata={
+                            "pred_elements": len(pred_order),
+                            "gt_elements": len(gt_order),
+                        },
+                    ),
                 )
-                kendall_tau = calculate_kendall_tau(pred_order, gt_order)
-
-                result.metrics.extend(
-                    [
-                        MetricScore(
-                            name=MetricType.READING_ORDER_F1,
-                            value=reading_order_f1,
-                            metadata={
-                                "pred_elements": len(pred_order),
-                                "gt_elements": len(gt_order),
-                            },
-                        ),
+                # A rank correlation needs at least one pair.
+                if len(set(pred_order) & set(gt_order)) >= 2:
+                    result.metrics.append(
                         MetricScore(
                             name=MetricType.KENDALL_TAU,
-                            value=kendall_tau,
+                            value=calculate_kendall_tau(pred_order, gt_order),
                         ),
-                    ],
-                )
+                    )
 
         except Exception as e:
             result.success = False
             result.error = str(e)
+            result.metrics = []  # part of a scoring says nothing, and every score kept is averaged
 
         return result
 
     def _elements_to_boxes(self, document: Document) -> list[dict]:
         """
-        Convert document elements to bounding boxes for mAP calculation.
+        Convert document elements to one bounding box per detected region.
+
+        Elements of one class with the same page and box are one region: PyMuPDF emits
+        an element per text line, each carrying its whole block's box, and the lines of a
+        block can be labelled differently (text, a capitals line, text again).
 
         Args:
             document: Parsed document
 
         Returns:
-            List of boxes with class and bbox coordinates
+            List of boxes with class and bbox coordinates, in the parser's coordinate space
         """
         boxes = []
+        seen_regions = set()
 
         for i, element in enumerate(document.elements):
             # Extract bounding box from metadata
@@ -202,6 +214,12 @@ class DocLayNetEvaluator(BaseEvaluator):
                 element_type = element.element_type.value
                 coco_category = ELEMENT_TYPE_TO_COCO.get(element_type, element_type)
 
+                page_number = element.page_number or element.metadata.page_number
+                region = (page_number, tuple(bbox), coco_category)
+                if region in seen_regions:
+                    continue
+                seen_regions.add(region)
+
                 boxes.append(
                     {
                         "id": f"{element_type}_{i}",
@@ -212,6 +230,53 @@ class DocLayNetEvaluator(BaseEvaluator):
                 )
 
         return boxes
+
+    def _to_image_space(
+        self,
+        boxes: list[dict],
+        document: Document,
+        gt_layout: dict,
+    ) -> list[dict]:
+        """
+        Scale boxes from PDF points to the pixels of the annotated page image.
+
+        DocLayNet annotates PNG renderings resized to 1025 x 1025, so each axis has its
+        own scale. PyMuPDF reports text boxes on the unrotated page, hence the rotation.
+
+        Args:
+            boxes: Predicted boxes in PDF points, top-left origin
+            document: Parsed document, whose source PDF gives the page size
+            gt_layout: Ground truth layout with the image 'width' and 'height'
+
+        Returns:
+            Copies of the boxes with bbox in image pixels
+
+        Raises:
+            ValueError: If either size is unknown, or the PDF has more than one page
+        """
+        image_width, image_height = gt_layout.get("width"), gt_layout.get("height")
+        if not image_width or not image_height:
+            raise ValueError("Ground truth image size unknown: cannot compare PDF points with image pixels")
+
+        path = document.source_path
+        if not path or not Path(path).is_file():
+            raise ValueError(f"PDF page size unknown: no readable source file ({path})")
+
+        with pymupdf.open(path) as pdf:
+            if pdf.page_count != 1:
+                raise ValueError(f"DocLayNet annotates single pages, but {path} has {pdf.page_count}")
+            page = pdf[0]
+            scale_x = image_width / page.rect.width
+            scale_y = image_height / page.rect.height
+            rotation = page.rotation_matrix
+
+        scaled = []
+        for box in boxes:
+            rect = pymupdf.Rect(box["bbox"]) * rotation
+            bbox = [rect.x0 * scale_x, rect.y0 * scale_y, rect.x1 * scale_x, rect.y1 * scale_y]
+            scaled.append({**box, "bbox": bbox})
+
+        return scaled
 
     def _annotations_to_boxes(self, layout: dict) -> list[dict]:
         """
@@ -243,87 +308,31 @@ class DocLayNetEvaluator(BaseEvaluator):
 
         return boxes
 
-    def _match_elements_to_annotations(
+    def _predicted_order(
         self,
-        document: Document,
-        gt_layout: dict,
+        pred_boxes: list[dict],
+        gt_boxes: list[dict],
         iou_threshold: float = 0.3,
-    ) -> dict[int, str]:
+    ) -> list[str]:
         """
-        Match predicted elements to ground truth annotations using bbox IoU.
+        Name each predicted region, in the parser's order, by the annotation it overlaps.
 
         Args:
-            document: Parsed document with elements
-            gt_layout: Ground truth layout annotations
+            pred_boxes: Predicted boxes in image pixels
+            gt_boxes: Ground truth boxes in image pixels, as [x1, y1, x2, y2]
             iou_threshold: Minimum IoU for considering a match
 
         Returns:
-            Dict mapping element index to annotation ID
+            Annotation ids; a region matching none keeps a unique id, so it counts against precision
         """
-        from data_ingestor.evaluation.metrics.layout_metrics import _calculate_iou
+        order = []
 
-        element_to_annotation = {}
-        annotations = gt_layout.get("annotations", [])
+        for i, pred in enumerate(pred_boxes):
+            best = max(gt_boxes, key=lambda gt: _calculate_iou(pred["bbox"], gt["bbox"]), default=None)
+            matched = best is not None and _calculate_iou(pred["bbox"], best["bbox"]) >= iou_threshold
+            order.append(best["id"] if matched else f"unmatched_{i}")
 
-        for i, element in enumerate(document.elements):
-            # Get element bbox
-            bbox = element.metadata.coordinates or element.bbox
-            if not bbox:
-                continue
-
-            # Find best matching annotation
-            best_iou = 0.0
-            best_annotation_id = None
-
-            for ann in annotations:
-                gt_bbox = ann.get("bbox", [])
-                if len(gt_bbox) != 4:
-                    continue
-
-                # Convert COCO format [x, y, w, h] to [x1, y1, x2, y2]
-                x, y, w, h = gt_bbox
-                gt_bbox_converted = [x, y, x + w, y + h]
-
-                iou = _calculate_iou(bbox, gt_bbox_converted)
-                if iou > best_iou:
-                    best_iou = iou
-                    best_annotation_id = str(ann.get("id"))
-
-            # Map if IoU exceeds threshold
-            if best_iou >= iou_threshold and best_annotation_id:
-                element_to_annotation[i] = best_annotation_id
-
-        logger.debug(
-            f"Matched {len(element_to_annotation)}/{len(document.elements)} "
-            f"elements to annotations (IoU >= {iou_threshold})",
-        )
-
-        return element_to_annotation
-
-    def _extract_reading_order(
-        self,
-        document: Document,
-        element_to_annotation_map: dict[int, str] | None = None,
-    ) -> list[str]:
-        """
-        Extract reading order from document elements.
-
-        Args:
-            document: Parsed document
-            element_to_annotation_map: Optional mapping from element index to annotation ID
-
-        Returns:
-            List of element IDs in reading order
-        """
-        # If we have a mapping from bbox matching, use annotation IDs
-        if element_to_annotation_map:
-            return [
-                element_to_annotation_map[i] for i in range(len(document.elements)) if i in element_to_annotation_map
-            ]
-
-        # Fallback: use element type and index
-        # #ASSUME: This will likely produce 0.0 metrics without bbox matching
-        return [f"{elem.element_type.value}_{i}" for i, elem in enumerate(document.elements)]
+        return order
 
     def _extract_ground_truth_order(self, layout: dict) -> list[str]:
         """
@@ -333,26 +342,24 @@ class DocLayNetEvaluator(BaseEvaluator):
             layout: Layout annotations with reading order
 
         Returns:
-            List of element IDs in correct reading order
+            Annotation ids in reading order, or nothing unless every annotation has a 'reading_order'.
+            Sorting by position instead would mark a correct two-column reading as wrong.
         """
         annotations = layout.get("annotations", [])
 
-        # Sort by reading order if available, otherwise by y-coordinate
-        if annotations and "reading_order" in annotations[0]:
-            annotations = sorted(annotations, key=lambda a: a.get("reading_order", 0))
-        else:
-            # Fallback: sort by y-coordinate (top-to-bottom)
-            annotations = sorted(
-                annotations,
-                key=lambda a: a.get("bbox", [0, 0, 0, 0])[1],  # y-coordinate
-            )
+        if not all("reading_order" in ann for ann in annotations):
+            return []
 
-        return [str(ann.get("id", i)) for i, ann in enumerate(annotations)]
+        ordered = sorted(annotations, key=lambda a: a["reading_order"])
+
+        return [str(ann.get("id", i)) for i, ann in enumerate(ordered)]
 
     def get_baseline_targets(self) -> dict[str, float]:
-        """Get DocLayNet baseline targets from Phase 1.5 config."""
+        """Get DocLayNet baseline targets from Phase 1.5 config.
+
+        There is no layout target: the planned one was for mAP, which layout F1 is not.
+        """
         return {
-            MetricType.MAP: 0.70,
             MetricType.READING_ORDER_F1: 0.85,
             MetricType.KENDALL_TAU: 0.80,
         }
@@ -368,7 +375,7 @@ class DocLayNetEvaluator(BaseEvaluator):
         """
         logger.info("Loading DocLayNet COCO annotations...")
 
-        for split in ["train", "val", "test"]:
+        for split in SPLITS:
             coco_file = self._coco_dir / f"{split}.json"
 
             if not coco_file.exists():
@@ -433,7 +440,7 @@ class DocLayNetEvaluator(BaseEvaluator):
         png_filename = f"{document_id}.png"
 
         # Search all splits for this document
-        for split in ["train", "val", "test"]:
+        for split in SPLITS:
             if split not in self._coco_data:
                 continue
 
@@ -460,6 +467,7 @@ class DocLayNetEvaluator(BaseEvaluator):
             # Convert to expected format
             formatted_annotations = []
             for ann in annotations:
+                order = {"reading_order": ann["reading_order"]} if "reading_order" in ann else {}
                 formatted_annotations.append(
                     {
                         "id": ann["id"],
@@ -470,8 +478,7 @@ class DocLayNetEvaluator(BaseEvaluator):
                         ),
                         "category_id": ann["category_id"],
                         "area": ann.get("area", 0),
-                        # Note: DocLayNet doesn't have explicit reading_order
-                        # Evaluator will fall back to y-coordinate sorting
+                        **order,  # DocLayNet itself has none; other COCO sets may
                     },
                 )
 
@@ -479,7 +486,14 @@ class DocLayNetEvaluator(BaseEvaluator):
                 f"Found {len(formatted_annotations)} annotations for {document_id} in {split}.json",
             )
 
-            return {"layout": {"annotations": formatted_annotations}}
+            # The image size is what predicted PDF coordinates are scaled to.
+            return {
+                "layout": {
+                    "width": image.get("width"),
+                    "height": image.get("height"),
+                    "annotations": formatted_annotations,
+                },
+            }
 
         # Not found in any split
         logger.error(f"Document {document_id} not found in any COCO split")

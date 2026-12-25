@@ -45,8 +45,6 @@ dependencies = [
     # Chunking, evaluation and benchmarking
     "tiktoken>=0.8.0,<1.0.0",
     "numpy>=1.26.1,<2.0.0",
-    "scipy>=1.11.0,<2.0.0",
-    "psutil>=5.9.0,<8.0.0",
     "tqdm>=4.66.1,<5.0.0",
     # Note: the full docling package is not a dependency. Conversion goes through a docling-serve
     # service (see conversion/); docling-core below supplies the document model and chunker.
@@ -352,13 +350,10 @@ module = [
     # Runtime deps without type stubs / py.typed
     "fitz",
     "fitz.*",
-    "psutil",
     "tqdm",
     "tqdm.*",
     "lingua",
     "lingua.*",
-    "scipy",
-    "scipy.*",
     "marker",
     "marker.*",
 ]
@@ -369,9 +364,6 @@ ignore_missing_imports = true
 # core) remain fully type-checked; track paying down the modules below.
 [[tool.mypy.overrides]]
 module = [
-    "data_ingestor.benchmarking.baseline",
-    "data_ingestor.benchmarking.config_tester",
-    "data_ingestor.benchmarking.fingerprint",
     "data_ingestor.benchmarking.orchestrator",
     "data_ingestor.benchmarking.runner",
     "data_ingestor.cli.main",

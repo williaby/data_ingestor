@@ -36,7 +36,13 @@ def calculate_section_f1(
     # Simple exact match implementation (Phase 1)
     # Phase 1.5 will add fuzzy matching and hierarchy weighting
 
-    matches = sum(1 for pred in predicted_sections if any(_sections_match(pred, gt) for gt in ground_truth_sections))
+    # Each true heading can be found once; repeats of it are false positives.
+    unmatched = list(ground_truth_sections)
+    for pred in predicted_sections:
+        found = next((gt for gt in unmatched if _sections_match(pred, gt)), None)
+        if found is not None:
+            unmatched.remove(found)
+    matches = len(ground_truth_sections) - len(unmatched)
 
     precision = matches / len(predicted_sections) if predicted_sections else 0.0
     recall = matches / len(ground_truth_sections) if ground_truth_sections else 0.0
@@ -75,7 +81,12 @@ def calculate_reading_order_f1(
     """
     Calculate Reading Order F1 score.
 
-    Measures how well the reading order (sequence) of elements is preserved.
+    Aligns the two sequences by their longest common subsequence (LCS):
+    precision = LCS / len(predicted), recall = LCS / len(truth). Missing and extra
+    elements therefore cost, and one misplaced element costs one element.
+
+    A run of the same id counts as one step (the lines of one region). Coming back
+    to a region later is kept, and costs precision.
 
     Args:
         predicted_order: List of element IDs in predicted order
@@ -83,9 +94,6 @@ def calculate_reading_order_f1(
 
     Returns:
         F1 score (0.0-1.0, higher = better)
-
-    # TODO(Phase 1.5): Implement longest common subsequence (LCS) approach
-    # TODO(Phase 1.5): Consider partial credit for near-miss orderings
     """
     if not ground_truth_order:
         return 1.0 if not predicted_order else 0.0
@@ -93,29 +101,33 @@ def calculate_reading_order_f1(
     if not predicted_order:
         return 0.0
 
-    # Simple implementation: check if elements appear in same relative order
-    # Phase 1.5 will use proper sequence alignment
-
-    # Find common elements
-    common = set(predicted_order) & set(ground_truth_order)
+    predicted = _collapse_runs(predicted_order)
+    truth = _collapse_runs(ground_truth_order)
+    common = _lcs_length(predicted, truth)
 
     if not common:
         return 0.0
 
-    # Extract subsequences of common elements
-    pred_subseq = [e for e in predicted_order if e in common]
-    gt_subseq = [e for e in ground_truth_order if e in common]
-
-    # Count matching positions (simplified)
-    matches = sum(1 for p, g in zip(pred_subseq, gt_subseq, strict=False) if p == g)
-
-    precision = matches / len(pred_subseq) if pred_subseq else 0.0
-    recall = matches / len(gt_subseq) if gt_subseq else 0.0
-
-    if precision + recall == 0:
-        return 0.0
+    precision = common / len(predicted)
+    recall = common / len(truth)
 
     return 2 * precision * recall / (precision + recall)
+
+
+def _collapse_runs(ids: list[str]) -> list[str]:
+    """Drop each id that repeats the one just before it."""
+    return [item for i, item in enumerate(ids) if i == 0 or item != ids[i - 1]]
+
+
+def _lcs_length(first: list[str], second: list[str]) -> int:
+    """Length of the longest common subsequence, keeping only one row of the table."""
+    previous = [0] * (len(second) + 1)
+    for item in first:
+        current = [0]
+        for j, other in enumerate(second):
+            current.append(previous[j] + 1 if item == other else max(previous[j + 1], current[j]))
+        previous = current
+    return previous[-1]
 
 
 def calculate_kendall_tau(
@@ -126,15 +138,14 @@ def calculate_kendall_tau(
     Calculate Kendall's tau rank correlation coefficient.
 
     Measures correlation between two rankings. Values range from -1 to 1.
+    Each element is ranked where it first appears.
 
     Args:
         predicted_order: List of element IDs in predicted order
         ground_truth_order: List of element IDs in correct order
 
     Returns:
-        Kendall's tau (-1.0 to 1.0, higher = better)
-
-    # TODO(Phase 1.5): Use scipy.stats.kendalltau for proper implementation
+        Kendall's tau (-1.0 to 1.0, higher = better); 0.0 with fewer than two common elements
     """
     # Find common elements
     common = set(predicted_order) & set(ground_truth_order)
@@ -143,8 +154,8 @@ def calculate_kendall_tau(
         return 0.0
 
     # Create rankings for common elements
-    pred_ranks = {elem: i for i, elem in enumerate(predicted_order) if elem in common}
-    gt_ranks = {elem: i for i, elem in enumerate(ground_truth_order) if elem in common}
+    pred_ranks = {elem: predicted_order.index(elem) for elem in common}
+    gt_ranks = {elem: ground_truth_order.index(elem) for elem in common}
 
     # Calculate concordant and discordant pairs
     concordant = 0

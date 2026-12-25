@@ -8,7 +8,7 @@ from typing import Any
 
 from data_ingestor.core.base import BaseParser
 from data_ingestor.core.config import Settings
-from data_ingestor.core.exceptions import ParserError, UnsupportedFormatError
+from data_ingestor.core.exceptions import NoExtractableTextError, ParserError, UnsupportedFormatError
 from data_ingestor.core.models import Document, DocumentFormat, ParserResult, ProcessingStatus
 from data_ingestor.utils.format_detector import FormatDetector
 
@@ -212,7 +212,7 @@ class DocumentRouter:
 
         # Try parsers in priority order
         errors: list[str] = []
-        textless = False  # a parser read the file and found nothing in it
+        textless = ""  # name of a parser that read the file and found nothing in it
         rejections: dict[str, None] = {}  # why parsers of this format refused the file, without repeats
         for parser in parsers:
             try:
@@ -235,7 +235,7 @@ class DocumentRouter:
                 # as completed would make the document vanish from the output
                 # #VERIFY: tests/test_router.py::TestNoExtractableText
                 if result.success and not result.elements:
-                    textless = True
+                    textless = parser.name
                     errors.append(f"{parser.name}: no text extracted")
                     logger.warning(f"Parser {parser.name} extracted no text")
                     continue
@@ -281,7 +281,12 @@ class DocumentRouter:
         if rejections:
             message = f"{message}: {'; '.join(rejections)}"
         if textless:
-            message = "No extractable text in this file: it needs OCR (use the chunk command with docling-serve)"
+            raise NoExtractableTextError(
+                message="No extractable text in this file: it needs OCR (use the chunk command with docling-serve)",
+                parser_name=textless,
+                document_path=document.source_path,
+                details={"errors": errors},
+            )
 
         raise ParserError(
             message=message,

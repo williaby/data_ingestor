@@ -1,0 +1,12 @@
+# Copy to data/benchmarks/config.yaml (ignored by git), or pass any path with "benchmark --config".
+#
+# DocLayNet: unpack DocLayNet_core.zip (COCO/, PNG/) and DocLayNet_extra.zip (PDF/, JSON/) into one
+# folder. Relative paths are resolved from the directory the command runs in.
+datasets:
+  doclaynet:
+    path: data/benchmarks/DocLayNet
+    annotations: COCO # train.json, val.json, test.json
+    documents: PDF # one single-page PDF per annotated image, same file name stem
+    # sample_size: 500 # leave out to run every document
+    # sample_strategy: random # or sequential
+    # sample_seed: 42

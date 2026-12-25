@@ -1,14 +1,16 @@
 """
 Unit tests for text fidelity metrics.
 
-Tests CER, BLEU, chrF, and text normalization with comprehensive
+Tests CER and text normalization with comprehensive
 coverage of all functions, branches, and edge cases.
 """
 
+import tracemalloc
+
+import pytest
+
 from data_ingestor.evaluation.metrics.text_metrics import (
-    calculate_bleu,
     calculate_cer,
-    calculate_chrf,
     normalize_text,
 )
 
@@ -98,189 +100,25 @@ class TestCalculateCER:
         assert cer == 0.2
 
 
-class TestCalculateBLEU:
-    """Test BLEU score calculation."""
+class TestCEREfficiency:
+    """CER must be usable on page-sized text."""
 
-    def test_identical_strings(self):
-        """Test BLEU with identical strings."""
-        text = "the quick brown fox jumps over the lazy dog"
-        bleu = calculate_bleu(text, text)
-        assert bleu == 1.0
+    def test_shared_start_and_end_do_not_change_the_distance(self):
+        """One substitution inside 17 reference characters: CER 1/17."""
+        assert calculate_cer("prefix-axc-suffix", "prefix-abc-suffix") == pytest.approx(1 / 17)
 
-    def test_empty_prediction(self):
-        """Test BLEU with empty prediction."""
-        bleu = calculate_bleu("", "hello world")
-        assert bleu == 0.0
+    def test_repeated_characters_at_both_ends(self):
+        """'aaaa' against 'aaaaaa': two deletions of six, however the ends are matched."""
+        assert calculate_cer("aaaa", "aaaaaa") == pytest.approx(1 / 3)
 
-    def test_empty_reference(self):
-        """Test BLEU with empty reference."""
-        bleu = calculate_bleu("hello world", "")
-        assert bleu == 0.0
+    def test_memory_grows_with_one_text_not_their_product(self):
+        """The full table for two 1,000-character texts took megabytes; one row does not."""
+        tracemalloc.start()
+        calculate_cer("ab" * 500, "ba" * 500)
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
 
-    def test_both_empty(self):
-        """Test BLEU with both empty."""
-        bleu = calculate_bleu("", "")
-        assert bleu == 0.0
-
-    def test_partial_overlap(self):
-        """Test BLEU with partial n-gram overlap."""
-        pred = "the cat sat on the mat"
-        ref = "the cat sat on the rug"  # More overlap needed
-        bleu = calculate_bleu(pred, ref)
-        # Some 1-grams, 2-grams, 3-grams match
-        assert 0.0 < bleu < 1.0
-
-    def test_zero_precision(self):
-        """Test BLEU when any n-gram precision is zero."""
-        pred = "a b c"
-        ref = "x y z w"
-        bleu = calculate_bleu(pred, ref)
-        # No n-gram matches
-        assert bleu == 0.0
-
-    def test_brevity_penalty_short(self):
-        """Test BLEU brevity penalty for short predictions."""
-        pred = "the cat sat on"
-        ref = "the cat sat on the mat and ate the fish"
-        bleu = calculate_bleu(pred, ref)
-        # Should be penalized for being too short
-        # With 4 tokens, we can get up to 2-grams but not 4-grams, resulting in 0.0
-        # This is expected behavior - need at least max_n tokens for BLEU
-        assert bleu >= 0.0
-
-    def test_brevity_penalty_long(self):
-        """Test BLEU with longer prediction (no penalty)."""
-        pred = "the cat sat on the mat and ate the fish today"
-        ref = "the cat sat on the mat"
-        bleu = calculate_bleu(pred, ref)
-        # No brevity penalty (pred >= ref), but precision may be lower
-        assert 0.0 < bleu <= 1.0
-
-    def test_max_n_parameter(self):
-        """Test BLEU with different max_n values."""
-        pred = "the quick brown fox"
-        ref = "the quick brown fox"
-        bleu_2 = calculate_bleu(pred, ref, max_n=2)
-        bleu_4 = calculate_bleu(pred, ref, max_n=4)
-        # Both should be 1.0 for identical strings
-        assert bleu_2 == 1.0
-        assert bleu_4 == 1.0
-
-    def test_case_insensitive(self):
-        """Test that BLEU is case insensitive."""
-        pred = "THE QUICK BROWN FOX"
-        ref = "the quick brown fox"
-        bleu = calculate_bleu(pred, ref)
-        assert bleu == 1.0
-
-    def test_single_word(self):
-        """Test BLEU with single word."""
-        pred = "hello"
-        ref = "hello"
-        bleu = calculate_bleu(pred, ref, max_n=1)
-        assert bleu == 1.0
-
-    def test_no_common_ngrams(self):
-        """Test BLEU with no common n-grams."""
-        pred = "completely different text"
-        ref = "other unrelated words"
-        bleu = calculate_bleu(pred, ref)
-        # No overlapping n-grams
-        assert bleu == 0.0
-
-
-class TestCalculateChrF:
-    """Test chrF (Character n-gram F-score) calculation."""
-
-    def test_identical_strings(self):
-        """Test chrF with identical strings."""
-        text = "hello world"
-        chrf = calculate_chrf(text, text)
-        assert chrf == 1.0
-
-    def test_empty_prediction(self):
-        """Test chrF with empty prediction."""
-        chrf = calculate_chrf("", "hello")
-        assert chrf == 0.0
-
-    def test_empty_reference(self):
-        """Test chrF with empty reference."""
-        chrf = calculate_chrf("hello", "")
-        assert chrf == 0.0
-
-    def test_both_empty(self):
-        """Test chrF with both empty."""
-        chrf = calculate_chrf("", "")
-        assert chrf == 0.0
-
-    def test_partial_overlap(self):
-        """Test chrF with partial character overlap."""
-        pred = "hello"
-        ref = "hallo"
-        chrf = calculate_chrf(pred, ref)
-        # Partial overlap - 'h', 'l', 'l', 'o' match, but position matters
-        assert 0.2 < chrf < 0.8
-
-    def test_whitespace_handling(self):
-        """Test chrF whitespace removal."""
-        pred = "hello world"
-        ref = "helloworld"
-        chrf = calculate_chrf(pred, ref)
-        # Should be identical after whitespace removal
-        assert chrf == 1.0
-
-    def test_beta_parameter(self):
-        """Test chrF with different beta values."""
-        pred = "hello"
-        ref = "hello world"
-        chrf_recall = calculate_chrf(pred, ref, beta=2.0)  # Favors recall
-        chrf_precision = calculate_chrf(pred, ref, beta=0.5)  # Favors precision
-        # Both should be > 0 but < 1
-        assert 0.0 < chrf_recall < 1.0
-        assert 0.0 < chrf_precision < 1.0
-
-    def test_max_n_parameter(self):
-        """Test chrF with different max_n values."""
-        pred = "hello"
-        ref = "hello"
-        chrf_2 = calculate_chrf(pred, ref, max_n=2)
-        chrf_6 = calculate_chrf(pred, ref, max_n=6)
-        # Both should be 1.0 for identical strings
-        assert chrf_2 == 1.0
-        assert chrf_6 == 1.0
-
-    def test_very_short_strings(self):
-        """Test chrF with very short strings."""
-        pred = "ab"
-        ref = "ab"
-        chrf = calculate_chrf(pred, ref, max_n=6)
-        # Should handle short strings gracefully
-        assert chrf == 1.0
-
-    def test_completely_different(self):
-        """Test chrF with completely different strings."""
-        pred = "abc"
-        ref = "xyz"
-        chrf = calculate_chrf(pred, ref)
-        # No character n-gram overlap
-        assert chrf == 0.0
-
-    def test_single_char_difference(self):
-        """Test chrF with single character difference."""
-        pred = "hello"
-        ref = "hella"
-        chrf = calculate_chrf(pred, ref)
-        # High overlap but not as high as expected due to n-gram effects
-        assert 0.4 < chrf < 0.8
-
-    def test_no_fscore_calculated(self):
-        """Test chrF when no f-scores can be calculated."""
-        # This shouldn't happen in practice but test the edge case
-        pred = "a"
-        ref = "a"
-        chrf = calculate_chrf(pred, ref, max_n=10)
-        # Should still get a score from lower n-grams
-        assert chrf > 0.0
+        assert peak < 1_000_000
 
 
 class TestNormalizeText:

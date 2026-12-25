@@ -1,13 +1,18 @@
 """Integration tests for benchmarking framework with real data."""
 
 import json
+import shutil
 from pathlib import Path
 
+import pymupdf
 import pytest
+import yaml
+from click.testing import CliRunner
 
 from data_ingestor.benchmarking.orchestrator import BenchmarkOrchestrator
 from data_ingestor.benchmarking.reporter import BenchmarkReporter
 from data_ingestor.benchmarking.runner import BenchmarkRunner
+from data_ingestor.cli.main import cli
 
 
 @pytest.mark.integration
@@ -19,18 +24,6 @@ class TestBenchmarkRunner:
         """Test BenchmarkRunner initialization with defaults."""
         runner = BenchmarkRunner()
 
-        assert runner.workers == 4
-        assert runner.batch_size == 32
-        assert runner.timeout == 120
-        assert runner.settings is not None
-
-    def test_runner_initialization_with_custom_settings(self) -> None:
-        """Test BenchmarkRunner initialization with custom settings."""
-        runner = BenchmarkRunner(workers=8, batch_size=16, timeout=60)
-
-        assert runner.workers == 8
-        assert runner.batch_size == 16
-        assert runner.timeout == 60
         assert runner.settings is not None
 
     def test_runner_has_router_configured(self) -> None:
@@ -43,13 +36,6 @@ class TestBenchmarkRunner:
         # Available parsers can be registered on a per-run router
         assert runner.available_parsers is not None
         assert "pymupdf" in runner.available_parsers
-
-    def test_runner_parallel_configuration(self) -> None:
-        """Test runner configures parallel processing correctly."""
-        runner = BenchmarkRunner(workers=2, batch_size=10)
-
-        assert runner.workers == 2
-        assert runner.batch_size == 10
 
 
 @pytest.mark.integration
@@ -66,8 +52,6 @@ class TestBenchmarkOrchestrator:
         orchestrator = BenchmarkOrchestrator()
 
         assert orchestrator.config is not None
-        assert orchestrator.config.workers == 4
-        assert orchestrator.config.batch_size == 32
 
     def test_orchestrator_initialization_custom_params(self, tmp_path: Path) -> None:
         """Test orchestrator with custom parameters."""
@@ -81,13 +65,9 @@ class TestBenchmarkOrchestrator:
         orchestrator = BenchmarkOrchestrator(
             datasets=["doclaynet"],
             parsers=["pymupdf"],
-            workers=2,
-            batch_size=16,
             output_dir=str(output_dir),
         )
 
-        assert orchestrator.config.workers == 2
-        assert orchestrator.config.batch_size == 16
         assert "doclaynet" in orchestrator.config.datasets
         assert "pymupdf" in orchestrator.config.parsers
 
@@ -107,19 +87,6 @@ class TestBenchmarkOrchestrator:
 
         # Output directory should be created in config
         assert orchestrator.config.output_dir.exists()
-
-    def test_orchestrator_parallel_execution_setup(self, tmp_path: Path) -> None:
-        """Test orchestrator parallel execution configuration."""
-        config_path = Path("data/benchmarks/config.yaml")
-        if not config_path.exists():
-            pytest.skip("Benchmark config.yaml not found")
-
-        orchestrator = BenchmarkOrchestrator(
-            workers=4,
-            output_dir=str(tmp_path / "parallel_results"),
-        )
-
-        assert orchestrator.config.workers == 4
 
 
 @pytest.mark.integration
@@ -273,16 +240,6 @@ class TestBenchmarkReporter:
 class TestBenchmarkingEdgeCases:
     """Test benchmarking edge cases with real scenarios."""
 
-    def test_runner_with_zero_timeout(self) -> None:
-        """Test runner with minimal timeout value."""
-        runner = BenchmarkRunner(timeout=1)
-        assert runner.timeout == 1
-
-    def test_runner_with_single_worker(self) -> None:
-        """Test runner with single worker (no parallelism)."""
-        runner = BenchmarkRunner(workers=1)
-        assert runner.workers == 1
-
     def test_reporter_with_minimal_structure(self, tmp_path: Path) -> None:
         """Test reporter with minimal results structure."""
         # Minimal valid structure
@@ -297,3 +254,150 @@ class TestBenchmarkingEdgeCases:
         reporter.generate_json(str(output_file))
 
         assert output_file.exists()
+
+
+# DocLayNet annotates 1025 x 1025 px renderings of the pages in its PDF/ folder.
+_PAGE, _IMAGE = (612, 792), 1025
+
+
+def _write_doclaynet(root: Path, pages: int = 3) -> None:
+    """A small dataset in the published DocLayNet layout: COCO/ annotations and PDF/ pages."""
+    (root / "PDF").mkdir(parents=True)
+    (root / "COCO").mkdir()
+    images, annotations = [], []
+    scale_x, scale_y = _IMAGE / _PAGE[0], _IMAGE / _PAGE[1]
+
+    for number in range(pages):
+        pdf = pymupdf.open()
+        page = pdf.new_page(width=_PAGE[0], height=_PAGE[1])
+        page.insert_textbox(pymupdf.Rect(72, 100, 540, 300), f"A sentence on page {number}. " * 20, fontsize=10)
+        x0, y0, x1, y1 = page.get_text("dict")["blocks"][0]["bbox"]
+        pdf.save(root / "PDF" / f"page{number}.pdf")
+        pdf.close()
+
+        images.append({"id": number, "file_name": f"page{number}.png", "width": _IMAGE, "height": _IMAGE})
+        bbox = [x0 * scale_x, y0 * scale_y, (x1 - x0) * scale_x, (y1 - y0) * scale_y]
+        annotations.append({"id": number + 1, "image_id": number, "category_id": 1, "bbox": bbox})
+
+    coco = {"images": images, "annotations": annotations, "categories": [{"id": 1, "name": "Text"}]}
+    (root / "COCO" / "test.json").write_text(json.dumps(coco))
+
+
+@pytest.mark.integration
+class TestBenchmarkCommandEndToEnd:
+    """The 'benchmark' command on a generated dataset, from config file to report."""
+
+    @staticmethod
+    def _run(tmp_path: Path, *extra: str):
+        config = tmp_path / "config.yaml"
+        config.write_text(f"datasets:\n  doclaynet:\n    path: {tmp_path / 'DocLayNet'}\n")
+        arguments = ["benchmark", "--config", str(config), "--output-dir", str(tmp_path / "out"), "-o", "r.json"]
+        result = CliRunner().invoke(cli, [*arguments, *extra])
+        # Rich wraps long paths; join the lines so they can be searched.
+        return result, result.output.replace("\n", "")
+
+    def test_published_layout_scores_and_reports(self, tmp_path: Path) -> None:
+        """Three annotated pages give a layout score for PyMuPDF and a CSV report."""
+        _write_doclaynet(tmp_path / "DocLayNet")
+
+        result, _ = self._run(tmp_path, "-p", "pymupdf4llm", "-p", "pymupdf")
+
+        assert result.exit_code == 0, result.output
+        saved = json.loads((tmp_path / "out" / "r.json").read_text())
+        parsers = saved["datasets"]["doclaynet"]["parsers"]
+        assert parsers["pymupdf"]["aggregated"]["successful_documents"] == 3
+        assert parsers["pymupdf"]["aggregated"]["mean_metrics"] == {"layout_f1": 1.0}
+        assert parsers["pymupdf4llm"]["aggregated"]["mean_metrics"] == {}
+        assert "No accuracy metric for pymupdf4llm" in result.output.replace("\n", "")
+        assert "No accuracy metric for pymupdf " not in result.output.replace("\n", "")
+
+        report = tmp_path / "metrics.csv"
+        result = CliRunner().invoke(
+            cli,
+            ["benchmark-report", str(tmp_path / "out" / "r.json"), "--format", "csv", "-o", str(report)],
+        )
+        assert result.exit_code == 0, result.output
+        assert "mean_layout_f1" in report.read_text()
+
+    @pytest.mark.parametrize("missing", ["DocLayNet", "DocLayNet/COCO", "DocLayNet/PDF"])
+    def test_missing_input_fails_and_names_the_path(self, tmp_path: Path, missing: str) -> None:
+        """A run with nothing to measure must not report success."""
+        _write_doclaynet(tmp_path / "DocLayNet")
+        shutil.rmtree(tmp_path / missing)
+
+        result, output = self._run(tmp_path)
+
+        assert result.exit_code == 1
+        assert str(tmp_path / missing) in output
+        assert "Benchmark Complete" not in output
+
+    def test_no_successful_document_fails(self, tmp_path: Path) -> None:
+        """Every page failing (here: no ground truth for it) exits 1 and says why."""
+        _write_doclaynet(tmp_path / "DocLayNet")
+        for pdf in (tmp_path / "DocLayNet" / "PDF").iterdir():
+            pdf.rename(pdf.with_name(f"other-{pdf.name}"))
+
+        result, output = self._run(tmp_path, "-p", "pymupdf")
+
+        assert result.exit_code == 1
+        assert "No document succeeded" in output
+        assert "Ground truth not found for other-page0" in output
+        # The per-document errors are kept for inspection.
+        assert (tmp_path / "out" / "r.json").exists()
+
+    def test_one_parser_succeeding_does_not_hide_another_that_never_did(self, tmp_path: Path) -> None:
+        """Two-page PDFs can be parsed but not scored against one-page annotations."""
+        _write_doclaynet(tmp_path / "DocLayNet")
+        for path in (tmp_path / "DocLayNet" / "PDF").iterdir():
+            with pymupdf.open(path) as pdf:
+                pdf.new_page()
+                pdf.saveIncr()
+
+        result, output = self._run(tmp_path, "-p", "pymupdf4llm", "-p", "pymupdf")
+
+        assert result.exit_code == 1, result.output
+        assert "No document succeeded for pymupdf on doclaynet" in output
+        assert "annotates single pages" in output
+        assert "Benchmark Complete" not in output
+        assert (tmp_path / "out" / "r.json").exists()
+
+    @pytest.mark.parametrize(
+        ("extra", "message"),
+        [
+            (["-p", "pymupdf", "-p", "pymupdf4llmm"], "Unknown parser: pymupdf4llmm"),
+            (["-d", "doclaynet", "-d", "pubtables"], "Cannot benchmark pubtables"),
+            (["-o", "."], "names a directory"),
+        ],
+    )
+    def test_a_run_that_cannot_finish_as_asked_never_starts(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        extra: list[str],
+        message: str,
+    ) -> None:
+        _write_doclaynet(tmp_path / "DocLayNet")
+        parsed = []
+        monkeypatch.setattr(BenchmarkRunner, "run_batch", lambda *args, **kwargs: parsed.append(args))
+        monkeypatch.chdir(tmp_path)
+
+        result, output = self._run(tmp_path, *extra)
+
+        assert result.exit_code == 1, result.output
+        assert message in output
+        assert parsed == []
+
+    def test_missing_config_file_is_named(self, tmp_path: Path) -> None:
+        """--config pointing nowhere fails on that path."""
+        result = CliRunner().invoke(cli, ["benchmark", "--config", str(tmp_path / "nowhere.yaml")])
+
+        assert result.exit_code == 2
+        assert "nowhere.yaml" in result.output
+
+    def test_example_config_is_loadable(self) -> None:
+        """The committed example parses and names the published folders."""
+        example = Path(__file__).parents[2] / "data" / "benchmarks" / "config.example.yaml"
+
+        dataset = yaml.safe_load(example.read_text())["datasets"]["doclaynet"]
+
+        assert (dataset["annotations"], dataset["documents"]) == ("COCO", "PDF")

@@ -144,8 +144,8 @@ uv run data-ingestor benchmark
 # Specific dataset/parser combination
 uv run data-ingestor benchmark -d doclaynet -p pymupdf
 
-# Custom configuration
-uv run data-ingestor benchmark -d doclaynet -p pymupdf -w 8 -o baseline.json
+# Custom dataset config (see data/benchmarks/config.example.yaml) and output file
+uv run data-ingestor benchmark -d doclaynet -p pymupdf --config my-config.yaml -o baseline.json
 
 # Generate reports
 uv run data-ingestor benchmark-report results/baseline.json
@@ -255,9 +255,8 @@ Export (export/)
         written atomically; tax returns are gated on consent
 
 Evaluation (evaluation/)
-    ├── DocLayNetEvaluator - Layout and reading order metrics
-    ├── PubTablesEvaluator - Table structure metrics (Phase 2)
-    └── Metrics: CER, BLEU, chrF, F1, mAP, TEDS
+    ├── DocLayNetEvaluator - Layout F1
+    └── Metrics: layout F1, section F1, reading order F1, Kendall tau, CER
 
 Benchmarking (benchmarking/)
     ├── BenchmarkOrchestrator - Multi-dataset parallel execution
@@ -343,9 +342,8 @@ Benchmarking (benchmarking/)
 - **Both**: Creates `.json` and `.md` files from single command
 
 **Evaluation Framework** (Phase 1b):
-- **DocLayNet**: 81,471 documents, layout mAP, reading order F1
-- **PubTables-1M**: Table structure TEDS metric (Phase 2)
-- **Metrics**: CER, BLEU, chrF, F1, mAP, TEDS
+- **DocLayNet**: 81,471 documents, layout F1 (its annotations carry no reading order, so none is reported)
+- Table structure has no evaluator yet (Phase 2)
 
 ## Project Structure
 
