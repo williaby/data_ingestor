@@ -19,6 +19,7 @@ from data_ingestor.conversion import ConversionResult
 from data_ingestor.core.exceptions import ConversionError
 from data_ingestor.export import chunk_set as chunk_set_module
 from data_ingestor.export import stored_consent
+from data_ingestor.pipeline.documents_sync import SyncReport
 from tests.docling_fixtures import WordTokenizer, build_sample_docling_json
 from tests.documents_api_fake import (
     API_KEY,
@@ -220,7 +221,16 @@ def test_the_run_reports_the_newest_updated_at_it_saw(
     assert "2026-03-01T13:00:00+00:00" in result.output
 
 
-def test_the_run_says_the_next_updated_since_must_overlap_the_newest_updated_at(
+def next_mark(result: Result) -> str:
+    """The one value the run says to pass as --updated-since next time."""
+    values = [
+        line.split(": ", 1)[1] for line in result.output.splitlines() if line.startswith("Next --updated-since: ")
+    ]
+    assert len(values) == 1, result.output
+    return values[0]
+
+
+def test_the_next_updated_since_overlaps_the_newest_updated_at_by_five_minutes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     pipeline: Pipeline,
@@ -230,7 +240,86 @@ def test_the_run_says_the_next_updated_since_must_overlap_the_newest_updated_at(
     # one was listed: a caller that polls with the newest value as it stands would miss it
     use_api(monkeypatch, FakeDocumentsApi([make_document(updated_at=T0)]))
     result = run(tmp_path / "out")
-    assert "pass a value at least 5 minutes earlier than this" in result.output
+    assert next_mark(result) == "2026-03-01T11:55:00+00:00"
+
+
+def test_the_next_updated_since_never_passes_a_failed_document(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    bad = make_document(updated_at=T0)
+    good = make_document(updated_at=T0 + timedelta(hours=3))
+    use_api(monkeypatch, FakeDocumentsApi([bad, good]))
+    pipeline.errors[bad["id"]] = ConversionError("docling-serve returned HTTP 504")
+    out = tmp_path / "out"
+
+    failed = run(out)
+
+    assert failed.exit_code == 1
+    assert next_mark(failed) == "2026-03-01T11:55:00+00:00"
+    # following that advice retries the document that failed
+    pipeline.errors.clear()
+    retried = run(out, "--updated-since", next_mark(failed))
+    assert retried.exit_code == 0, retried.output
+    assert written(out) == {bad["id"], good["id"]}
+    assert next_mark(retried) == "2026-03-01T14:55:00+00:00"
+
+
+def test_a_failure_of_unknown_age_keeps_the_callers_updated_since(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    # a stored set the listings do not reach, and the API cannot say when its document changed
+    stored = make_document(category="Other", document_type="tax_return", consent_on_file=True, updated_at=T0)
+    api = FakeDocumentsApi([stored])
+    use_api(monkeypatch, api)
+    out = tmp_path / "out"
+    write_consented_set(out, stored)
+    api.add(make_document(updated_at=T0 + timedelta(days=2)))
+    api.detail_status[stored["id"]] = 500
+    since = "2026-03-02T00:00:00+00:00"
+
+    with_mark = run(out, "--updated-since", since)
+
+    assert with_mark.exit_code == 1
+    assert next_mark(with_mark) == since
+
+
+def test_a_run_that_lists_nothing_keeps_the_callers_updated_since(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    use_api(monkeypatch, FakeDocumentsApi([make_document(updated_at=T0)]))
+    result = run(tmp_path / "out", "--updated-since", "2026-04-01T00:00:00+00:00")
+    assert result.exit_code == 0, result.output
+    assert next_mark(result) == "2026-04-01T00:00:00+00:00"
+
+
+@pytest.mark.parametrize(
+    ("updated_since", "newest", "failed", "expected"),
+    [
+        (None, None, [], None),
+        (None, T0, [None], None),
+        (T0, T0 + timedelta(days=1), [None, T0 - timedelta(days=1)], T0 - timedelta(days=1, minutes=5)),
+        (T0, None, [T0 - timedelta(days=9)], T0 - timedelta(days=9, minutes=5)),
+        # the documents API may send a time without a zone, which is read as UTC
+        (T0, T0.replace(tzinfo=None) + timedelta(days=1), [None], T0),
+    ],
+)
+def test_the_next_updated_since_is_the_earliest_safe_time(
+    updated_since: datetime | None,
+    newest: datetime | None,
+    failed: list[datetime | None],
+    expected: datetime | None,
+) -> None:
+    report = SyncReport(updated_since=updated_since, newest_updated_at=newest, failed_updated_at=failed)
+    assert report.next_updated_since == expected
 
 
 def test_a_run_with_nothing_to_do_succeeds(
@@ -244,7 +333,7 @@ def test_a_run_with_nothing_to_do_succeeds(
     assert result.exit_code == 0, result.output
     assert written(tmp_path / "out") == set()
     assert "Newest updated_at listed: none" in result.output
-    assert "at least 5 minutes" not in result.output  # no value was listed, so there is nothing to back off from
+    assert next_mark(result) == "none (run without --updated-since)"
 
 
 def test_a_partial_conversion_is_not_written_and_fails_the_run(

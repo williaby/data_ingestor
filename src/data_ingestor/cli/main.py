@@ -333,7 +333,8 @@ def chunk(
     DATA_INGESTOR_LLC_MANAGER_API_KEY or DATA_INGESTOR_LLC_MANAGER_API_KEY_FILE),
     downloads each file, and chunks it. Every run also checks consent on every
     tax return, whatever ``--updated-since`` says, and rewrites a withdrawn
-    document's chunk set without text. It exits 1 if any document failed.
+    document's chunk set without text. It exits 1 if any document failed, and
+    prints the value to pass as --updated-since next time.
 
     Example:
         data-ingestor chunk sample.pdf --document-id 0b1c2d3e-4f50-4a61-8b72-93a4b5c6d7e8
@@ -454,17 +455,11 @@ def _chunk_from_llc_manager(
         soft_wrap=True,
     )
     console.print(f"Newest updated_at listed: {newest}", soft_wrap=True)
-    if report.newest_updated_at is not None:
-        # The service stamps updated_at when its transaction starts, so a row can commit after a
-        # later one was listed; the next --updated-since must reach back past that.
-        # #ASSUME: no documents-API transaction outlasts 5 minutes
-        # #VERIFY: confirm the longest write transaction with the llc-manager owner; a longer one
-        # needs a wider overlap than the 5 minutes printed here
-        console.print(
-            "For the next --updated-since, pass a value at least 5 minutes earlier than this "
-            "(a document that committed late can carry an earlier updated_at).",
-            soft_wrap=True,
-        )
+    # Safe to pass as it stands, after a failed run too: it already overlaps the newest value by the
+    # margin a late commit needs, and it does not pass a failed document.
+    mark = report.next_updated_since
+    advice = mark.isoformat() if mark else "none (run without --updated-since)"
+    console.print(f"Next --updated-since: {advice}", soft_wrap=True)
     if not report.ok:
         sys.exit(1)
 

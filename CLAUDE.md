@@ -316,8 +316,8 @@ Benchmarking (benchmarking/)
   documents from the document store's HTTP API (`DATA_INGESTOR_LLC_MANAGER_URL`, key from
   `DATA_INGESTOR_LLC_MANAGER_API_KEY` or `_API_KEY_FILE`), downloads each file to a private temp
   directory, and chunks it. `--updated-since` limits the document listing only (and the service stamps
-  `updated_at` when a transaction starts, so the next mark must overlap: at least 5 minutes before the
-  "Newest updated_at listed" the run prints): every run also lists
+  `updated_at` when a transaction starts, so the next mark must overlap: the run prints "Next
+  --updated-since", 5 minutes before the newest `updated_at` listed or the oldest failed one): every run also lists
   the whole Tax Returns category and reconciles consent for each, and consent is re-read from the
   current record before conversion and again before the write. It exits 1 if any document failed. The
   single-file options and `FILE_PATH` are refused with this flag. A listing is read again once when a

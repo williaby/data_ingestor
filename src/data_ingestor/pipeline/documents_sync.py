@@ -4,9 +4,9 @@ import logging
 import os
 import tempfile
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +25,18 @@ from data_ingestor.sources import TAX_RETURNS_CATEGORY, DocumentRecord, Document
 
 logger = logging.getLogger(__name__)
 
+# The service stamps updated_at when its transaction starts, so a row can commit after a later one
+# was listed; the next --updated-since must reach back past that.
+# #ASSUME: no documents-API transaction outlasts 5 minutes
+# #VERIFY: confirm the longest write transaction with the llc-manager owner; a longer one needs a
+# wider overlap than this
+UPDATED_SINCE_OVERLAP = timedelta(minutes=5)
+
+
+def _as_utc(moment: datetime) -> datetime:
+    # A time without a zone is read as UTC, as the documents client does when it sends one.
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
+
 
 @dataclass
 class SyncReport:
@@ -36,11 +48,32 @@ class SyncReport:
     unchanged: list[str] = field(default_factory=list)
     failed: list[tuple[str, str]] = field(default_factory=list)
     newest_updated_at: datetime | None = None
+    updated_since: datetime | None = None  # the caller's own mark
+    failed_updated_at: list[datetime | None] = field(default_factory=list)  # None when unknown
 
     @property
     def ok(self) -> bool:
         """True when no document failed."""
         return not self.failed
+
+    @property
+    def next_updated_since(self) -> datetime | None:
+        """The ``updated_since`` that is safe for the next run, or None to run without one.
+
+        It is the newest ``updated_at`` listed less ``UPDATED_SINCE_OVERLAP``, and never later than
+        a failed document's ``updated_at`` less the same. The caller's own mark is not moved forward
+        when nothing was listed or a failed document's time is unknown.
+        """
+        # #CRITICAL: Data Integrity: a mark past a failed document would leave it unchunked for good
+        # #VERIFY: tests/unit/test_chunk_from_llc_manager.py::test_the_next_updated_since_never_passes_a_failed_document
+        bounds = [_as_utc(m) - UPDATED_SINCE_OVERLAP for m in self.failed_updated_at if m is not None]
+        if self.newest_updated_at is None or None in self.failed_updated_at:
+            if self.updated_since is None:
+                return None
+            bounds.append(_as_utc(self.updated_since))
+        else:
+            bounds.append(_as_utc(self.newest_updated_at) - UPDATED_SINCE_OVERLAP)
+        return min(bounds)
 
 
 def sync_documents(
@@ -88,8 +121,8 @@ def sync_documents(
         updated_since: Only chunk documents updated at or after this time
 
     Returns:
-        The report; ``failed`` lists documents that must be retried, so the caller should not
-        move its ``updated_since`` mark past them
+        The report; ``failed`` lists documents that must be retried, and ``next_updated_since`` is
+        the mark for the next run that does not pass them
 
     Raises:
         DocumentSourceError: If a listing cannot be read completely
@@ -97,11 +130,15 @@ def sync_documents(
     updated = client.list_documents(updated_since=updated_since)
     tax_returns = client.list_documents(category=TAX_RETURNS_CATEGORY)
 
-    report = SyncReport(newest_updated_at=max((r.updated_at for r in updated), default=None))
+    report = SyncReport(
+        newest_updated_at=max((r.updated_at for r in updated), default=None),
+        updated_since=updated_since,
+    )
     sync = _Sync(client, settings, output_dir, report)
     updated_ids = {record.id for record in updated}
     # The Tax Returns listing is read second, so for a document in both it is the newer copy.
     candidates = {record.id: record for record in [*updated, *tax_returns]}
+    sync.note_updated_at(candidates.values())
     # #CRITICAL: Security: consent and deletions are settled for every document before any
     # conversion starts, so a slow, failing or killed conversion cannot leave withdrawn text behind
     # #VERIFY: tests/unit/test_chunk_from_llc_manager.py::test_every_consent_withdrawal_is_on_disk_before_the_first_conversion
@@ -125,6 +162,11 @@ class _Sync:
         self._report = report
         self._file_mode = int(settings.chunks_file_mode, 8)
         self.pending: list[DocumentRecord] = []  # what the second pass converts
+        self._updated_at: dict[str, datetime] = {}
+
+    def note_updated_at(self, records: Iterable[DocumentRecord]) -> None:
+        """Remember each document's time, so a failure can hold the next mark back to it."""
+        self._updated_at.update((str(record.id), record.updated_at) for record in records)
 
     def guarded(self, document_id: str, step: Callable[..., None], *args: object) -> None:
         """Run one document's step; a failure is recorded and does not stop the run."""
@@ -136,6 +178,7 @@ class _Sync:
             # #VERIFY: tests/unit/test_chunk_from_llc_manager.py::test_an_unexpected_error_in_one_document_does_not_stop_later_withdrawals
             logger.warning("Failed %s: %s", document_id, type(exc).__name__)
             self._report.failed.append((document_id, failure_reason(exc)))
+            self._report.failed_updated_at.append(self._updated_at.get(document_id))
 
     # -- consent ---------------------------------------------------------------------
 
@@ -187,6 +230,7 @@ class _Sync:
         if record is None:
             self._withdraw_gone(document_id)
         else:
+            self.note_updated_at([record])
             self.check_listed(record, in_updated=False)
 
     def check_listed(self, listed: DocumentRecord, in_updated: bool) -> None:
