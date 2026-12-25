@@ -95,6 +95,11 @@ def _letters(text: str) -> str:
     return "".join(filter(str.isalnum, plain))
 
 
+def _table_letters(markdown: str) -> str:
+    """The letters of a table, read cell by cell, so that no link target is read across two of them."""
+    return "".join(map(_letters, markdown.split("|")))
+
+
 def _text_layer_lines(page: fitz.Page) -> list[list[str]]:
     """The lines with letters or digits of each text block of a page.
 
@@ -151,15 +156,24 @@ def _without_copies(page: fitz.Page, found: list[DocumentElement], printed: str)
     ):
         return printed
     # The tables pymupdf4llm prints: found the same way, and none with a single row or column
+    swaps: list[tuple[str, str]] = []  # what each table printed, and what it should have
     for table in page.find_tables(strategy="lines_strict").tables:
-        names = table.header.names
-        merged = any(cell is None for row in table.rows for cell in row.cells)
-        if table.row_count < 2 or table.col_count < 2 or (all(names) and not merged):
+        if table.row_count < 2 or table.col_count < 2:
             continue
-        headings = _letters("|".join(name or f"Col{i + 1}" for i, name in enumerate(names)))
-        unfilled = _letters(table.to_markdown(fill_empty=False))[len(headings) :]
-        on_page = _letters("|".join(name or "" for name in names)) + unfilled
-        printed = printed.replace(_letters(table.to_markdown()), on_page, 1)
+        filled = on_page = _table_letters(table.to_markdown())
+        names = table.header.names
+        if not all(names) or any(cell is None for row in table.rows for cell in row.cells):
+            headings = _table_letters("|".join(name or f"Col{i + 1}" for i, name in enumerate(names)))
+            unfilled = _table_letters(table.to_markdown(fill_empty=False))[len(headings) :]
+            on_page = _table_letters("|".join(name or "" for name in names)) + unfilled
+        swaps.append((filled, on_page))
+    # A short table can read like a part of a longer one. The longest are placed first, and each keeps
+    # its place as a character that no letters match until all are placed
+    swaps.sort(key=lambda swap: len(swap[0]), reverse=True)
+    for place, (filled, _) in enumerate(swaps):
+        printed = printed.replace(filled, chr(0xE000 + place), 1)
+    for place, (_, on_page) in enumerate(swaps):
+        printed = printed.replace(chr(0xE000 + place), on_page)
     return printed
 
 
@@ -180,7 +194,10 @@ def _left_out_elements(page: fitz.Page, page_number: int, found: list[DocumentEl
     """
     blocks = _text_layer_lines(page)
     layer = Counter(_letters("".join(chain.from_iterable(blocks))))
-    printed = "".join(_letters(element.content) for element in found)
+    printed = "".join(
+        (_table_letters if element.element_type == ElementType.TABLE else _letters)(element.content)
+        for element in found
+    )
     kept = _without_copies(page, found, printed)
     missing = _unmatched_lines(blocks, kept)
     # A line that only moved, as between table cells, is neither short of letters nor has an unknown word.
