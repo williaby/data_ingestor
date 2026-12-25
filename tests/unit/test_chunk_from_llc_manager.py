@@ -349,6 +349,71 @@ def test_a_document_with_a_missing_file_fails_the_run(
     assert written(tmp_path / "out") == set()
 
 
+# --- one bad document never stops the run ----------------------------------------------
+
+PRIVATE_TEXT = "ZEBRA-PRIVATE-SENTENCE"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        IndexError(PRIVATE_TEXT),
+        AttributeError(PRIVATE_TEXT),
+        KeyError(PRIVATE_TEXT),
+        RuntimeError(PRIVATE_TEXT),
+        ValueError(PRIVATE_TEXT),
+    ],
+    ids=lambda error: type(error).__name__,
+)
+def test_an_unexpected_error_in_one_document_does_not_stop_later_withdrawals(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+    caplog: pytest.LogCaptureFixture,
+    error: Exception,
+) -> None:
+    # a malformed tree raises errors of this kind from inside the converter's libraries, and their
+    # messages can quote the document
+    taxed = make_tax_return(consent_on_file=True, updated_at=T0 + timedelta(hours=1))
+    api = FakeDocumentsApi([taxed])
+    use_api(monkeypatch, api)
+    out = tmp_path / "out"
+    write_consented_set(out, taxed)
+    bad = api.add(make_document(updated_at=T0))
+    api.set_consent(taxed["id"], False)
+    pipeline.errors[bad["id"]] = error
+
+    result = run(out)
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), repr(result.exception)  # reported, not a crash
+    assert load(out, taxed["id"])["chunks"] == []
+    assert f"{bad['id']}: unexpected {type(error).__name__}" in result.output
+    assert "withdrawn 1" in result.output
+    assert PRIVATE_TEXT not in result.output
+    assert PRIVATE_TEXT not in caplog.text
+
+
+def test_a_file_error_is_reported_without_the_file_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    doc = make_document(updated_at=T0)
+    use_api(monkeypatch, FakeDocumentsApi([doc]))
+    pipeline.errors[doc["id"]] = FileNotFoundError(2, "No such file or directory", f"/srv/{PRIVATE_TEXT}.pdf")
+
+    result = run(tmp_path / "out")
+
+    assert result.exit_code == 1
+    assert f"{doc['id']}: file operation failed (FileNotFoundError: No such file or directory)" in result.output
+    assert PRIVATE_TEXT not in result.output
+    assert PRIVATE_TEXT not in caplog.text
+
+
 # --- consent: every Tax Returns document, every run --------------------------------------
 
 

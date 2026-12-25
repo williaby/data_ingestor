@@ -1,6 +1,7 @@
 """Chunk the documents a document store lists, and keep tax-return consent current."""
 
 import logging
+import os
 import tempfile
 import uuid
 from collections.abc import Callable
@@ -118,12 +119,12 @@ class _Sync:
         """Run one document's step; a failure is recorded and does not stop the run."""
         try:
             step(*args)
-        except OSError as exc:
+        except Exception as exc:
+            # #CRITICAL: Security: whatever one document raises, the documents after it still get
+            # their consent check; an error type nobody planned for must not end the run
+            # #VERIFY: tests/unit/test_chunk_from_llc_manager.py::test_an_unexpected_error_in_one_document_does_not_stop_later_withdrawals
             logger.warning("Failed %s: %s", document_id, type(exc).__name__)
-            self._report.failed.append((document_id, f"file operation failed: {exc}"))
-        except (DataIngestorError, ValueError) as exc:
-            logger.warning("Failed %s: %s", document_id, type(exc).__name__)
-            self._report.failed.append((document_id, str(exc)))
+            self._report.failed.append((document_id, failure_reason(exc)))
 
     # -- consent ---------------------------------------------------------------------
 
@@ -237,6 +238,21 @@ class _Sync:
                 document_fields=fields,
             )
         return chunk_set, fields
+
+
+def failure_reason(exc: Exception) -> str:
+    """Say why a document failed without quoting anything that may come from the document.
+
+    Only this package's own errors are written to be shown. An ``OSError`` message carries file
+    names, and any other message (a validation error, for one) can quote document text, so those
+    are reported by their type, with the operating system's fixed text for an error number.
+    """
+    if isinstance(exc, DataIngestorError):
+        return str(exc)
+    if isinstance(exc, OSError):
+        detail = f": {os.strerror(exc.errno)}" if exc.errno else ""
+        return f"file operation failed ({type(exc).__name__}{detail})"
+    return f"unexpected {type(exc).__name__}"
 
 
 def _withdrawal_failed(exc: OSError) -> DataIngestorError:

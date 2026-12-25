@@ -436,6 +436,17 @@ def test_cli_chunk_reports_a_conversion_error(tmp_path: Path, monkeypatch: pytes
     assert not out.exists()
 
 
+def test_cli_chunk_reports_an_unexpected_error_by_type_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_pipeline(monkeypatch, _fake_client(error=IndexError("ZEBRA-PRIVATE-SENTENCE")))
+    out = tmp_path / "out"
+    result = CliRunner().invoke(cli, _chunk_args(_source(tmp_path), "--output-dir", str(out)))
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
+    assert "unexpected IndexError" in result.output
+    assert "ZEBRA" not in result.output
+    assert not out.exists()
+
+
 def test_cli_chunk_reports_a_bad_service_url_without_a_traceback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

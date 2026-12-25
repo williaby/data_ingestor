@@ -392,6 +392,7 @@ def _chunk_one_file(settings: Settings, console: Console, output_dir: Path, job:
     from data_ingestor.core.exceptions import ChunkingError
     from data_ingestor.export import is_tax_return, write_chunk_set
     from data_ingestor.pipeline.chunk_job import build_document_chunk_set, file_sha256
+    from data_ingestor.pipeline.documents_sync import failure_reason
 
     if is_tax_return(job.labels):
         # #CRITICAL: Security: a file labelled as a tax return is never converted here, since this
@@ -417,6 +418,10 @@ def _chunk_one_file(settings: Settings, console: Console, output_dir: Path, job:
         target = write_chunk_set(chunk_set, output_dir, file_mode=int(settings.chunks_file_mode, 8))
     except (ConversionError, ChunkingError, OSError, ValueError) as exc:
         console.print(f"[bold red]Error:[/bold red] {exc}")
+        sys.exit(1)
+    except Exception as exc:
+        # A converter or chunker library error can quote document text, so only its type is shown.
+        console.print(f"[bold red]Error:[/bold red] {failure_reason(exc)}")
         sys.exit(1)
 
     console.print(f"[bold green]Wrote {chunk_set['total_chunks']} chunks:[/bold green] {target}")
