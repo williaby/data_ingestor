@@ -1,86 +1,76 @@
 #!/usr/bin/env python3
-"""Fuzzing harness for PDF parser functionality.
+"""Fuzz the PyMuPDF parser with damaged PDFs.
 
-This fuzzer tests the PyMuPDF-based parsers for crashes, hangs, and unexpected
-behavior when processing malformed or adversarial PDF inputs.
-
-Target Areas:
-- PDF parsing and validation
-- Text extraction
-- Metadata extraction
-- Block processing
-- Error handling for corrupted/malformed PDFs
-- Memory management for large PDFs
+Half the inputs are a small valid PDF with some bytes overwritten, which gets past the file
+header and into text extraction; the rest are the raw fuzz bytes. The parser may refuse a file
+with a DataIngestorError or report failure in its result. Anything else is a finding, also
+when the parser caught it (see hidden_errors).
 """
 
+import contextlib
 import sys
 import tempfile
 from pathlib import Path
 
 import atheris
+import pymupdf
 
-# Instrument imports before importing target code
 with atheris.instrument_imports():
+    from hidden_errors import surfaced_errors
+
+    from data_ingestor.core.exceptions import DataIngestorError
     from data_ingestor.core.models import Document, DocumentFormat
     from data_ingestor.parsers.pdf_parser import PyMuPDFParser
 
 
+def _base_pdf() -> bytes:
+    with pymupdf.open() as pdf:
+        for number in (1, 2):
+            page = pdf.new_page()
+            page.insert_text((72, 72), f"Heading on page {number}", fontsize=18)
+            page.insert_text((72, 110), "Body text of a made-up document.", fontsize=11)
+        return pdf.tobytes()
+
+
+BASE_PDF = _base_pdf()
+
+# Damaged files are the point: printing MuPDF's complaint about each one would bury the log
+pymupdf.TOOLS.mupdf_display_errors(False)
+pymupdf.TOOLS.mupdf_display_warnings(False)
+
+
 def TestOneInput(data: bytes) -> None:
-    """Fuzz target for PDF parsing.
+    """Parse one damaged or arbitrary file."""
+    fdp = atheris.FuzzedDataProvider(data)
+    if fdp.ConsumeBool():
+        payload = bytearray(BASE_PDF)
+        for _ in range(fdp.ConsumeIntInRange(0, 16)):
+            payload[fdp.ConsumeIntInRange(0, len(payload) - 1)] = fdp.ConsumeIntInRange(0, 255)
+    else:
+        payload = bytearray(fdp.ConsumeBytes(fdp.remaining_bytes()))
 
-    Args:
-        data: Arbitrary byte sequence to use as PDF input
-    """
-    # Skip inputs that are too small to be valid PDFs
-    if len(data) < 10:
-        return
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "input.pdf"
+        path.write_bytes(bytes(payload))
+        document = Document(format=DocumentFormat.PDF, source_path=str(path))
+        with surfaced_errors(), contextlib.suppress(DataIngestorError):
+            PyMuPDFParser().parse(document)
 
-    try:
-        # Create temporary file for PDF data
-        # PyMuPDFParser.parse() requires a file path
-        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp_file:
-            tmp_path = Path(tmp_file.name)
-            tmp_file.write(data)
 
-        try:
-            # Create Document model
-            document = Document(
-                document_id="fuzz-test",
-                format=DocumentFormat.PDF,
-                source_path=tmp_path,
-            )
-
-            # Test PyMuPDF parser
-            parser = PyMuPDFParser()
-
-            # Parse document (this is where crashes/hangs would occur)
-            result = parser.parse(document)
-
-            # Access result properties to trigger processing
-            if result.elements:
-                for element in result.elements[:5]:  # Limit to first 5 elements
-                    _ = element.content
-                    _ = element.element_type
-                    _ = element.page_number
-
-            # Access metadata to trigger processing
-            if result.metadata:
-                _ = result.metadata.get("page_count")
-                _ = result.metadata.get("author")
-
-        finally:
-            # Clean up temporary file
-            if tmp_path.exists():
-                tmp_path.unlink()
-
-    except Exception:  # nosec B110
-        # Catch all exceptions - fuzzer should not crash on invalid input
-        # Fuzzing requires handling all edge cases without propagating exceptions
-        pass
+def check_base_pdf() -> None:
+    """Parse the undamaged file: if no parse succeeded, every failure would pass for a refused file."""
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "base.pdf"
+        path.write_bytes(BASE_PDF)
+        result = PyMuPDFParser().parse(Document(format=DocumentFormat.PDF, source_path=str(path)))
+    if not (result.success and result.elements):
+        msg = f"the undamaged PDF was not parsed: {result.error_message}"
+        raise AssertionError(msg)
 
 
 def main() -> None:
-    """Main entry point for fuzzer."""
+    """Run the fuzzer."""
+    check_base_pdf()
     atheris.Setup(sys.argv, TestOneInput)
     atheris.Fuzz()
 

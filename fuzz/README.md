@@ -65,36 +65,42 @@ vulnerabilities and edge cases.
 - Infinite loops in chunk splitting
 - Memory exhaustion from adversarial document structures
 
+### 4. `fuzz_docling_mapper.py`
+
+**Target**: `docling_json_to_document` ([docling_mapper.py](../src/data_ingestor/conversion/docling_mapper.py))
+
+**Test Areas**: a small valid document tree with values replaced, keys removed and references redirected.
+The mapper may only refuse it with a `DataIngestorError`; any other exception is a finding, because the mapper
+is meant to refuse bad input with a `ConversionError`.
+
 ## Running Fuzzers Locally
 
 ### Prerequisites
 
-```bash
-# Install Atheris (Python 3.8-3.11 required)
-pip install atheris
+Atheris needs Python 3.8 to 3.11.
 
-# Install project dependencies
-uv sync --no-group dev
+```bash
+uv venv -p 3.11 .venv-fuzz
+uv pip install -p .venv-fuzz atheris .
 ```
 
 ### Run Individual Fuzzer
 
+Run from an empty directory, so crash files and the corpus do not land in the source tree.
+
 ```bash
-# Run PDF parser fuzzer for 60 seconds
-python fuzz/fuzz_pdf_parser.py -atheris_runs=1000000
-
-# Run document router fuzzer with custom timeout
-python fuzz/fuzz_document_router.py -max_total_time=300
-
-# Run chunker fuzzer with specific seed corpus
-python fuzz/fuzz_chunker.py -atheris_runs=500000
+# One harness for five minutes
+<repo>/.venv-fuzz/bin/python <repo>/fuzz/fuzz_chunker.py -max_total_time=300
 ```
+
+`tests/unit/test_fuzz_harnesses.py` runs every harness without Atheris and fails if one no longer reaches
+the code it names.
 
 ### Run with Coverage-Guided Fuzzing
 
 ```bash
 # Generate coverage report while fuzzing
-python fuzz/fuzz_pdf_parser.py -atheris_runs=100000 \
+<repo>/.venv-fuzz/bin/python <repo>/fuzz/fuzz_pdf_parser.py -atheris_runs=100000 \
     -print_pcs=1 \
     -print_coverage=1
 ```
@@ -108,7 +114,7 @@ Fuzzing runs automatically on every push and pull request via
 - **Fuzz Duration**: 600 seconds (10 minutes) per PR/commit
 - **Sanitizer**: AddressSanitizer (detects memory errors)
 - **Output**: SARIF reports uploaded to GitHub Security
-- **Artifacts**: Crash inputs saved for 7 days
+- **Artifacts**: Crash inputs uploaded when the job fails
 
 **On Failure**:
 1. Workflow marks PR as failing
@@ -146,7 +152,7 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow
 
 **Action Required**:
 1. Download crash input from GitHub Actions artifacts
-2. Reproduce locally: `python fuzz/fuzz_pdf_parser.py crash-input-file`
+2. Reproduce locally: `<repo>/.venv-fuzz/bin/python <repo>/fuzz/fuzz_pdf_parser.py crash-input-file`
 3. Debug and fix root cause in source code
 4. Verify fix: Re-run fuzzer with crash input (should not crash)
 
@@ -154,20 +160,19 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow
 
 ### Writing Fuzzing Harnesses
 
-1. **Handle All Exceptions**: Fuzzers must catch all exceptions to avoid false positives
+1. **Catch only documented errors**: a harness that catches `Exception` cannot find anything, and keeps
+   passing after the API it calls is renamed
    ```python
    try:
-       result = parser.parse(document)
-   except Exception:  # nosec B110
-       # Expected for malformed inputs
-       pass
+       parser.parse(document)
+   except DataIngestorError:  # the documented way to refuse a file
+       return
    ```
 
-2. **Limit Execution Time**: Prevent infinite loops by limiting iterations
-   ```python
-   for element in result.elements[:5]:  # Limit to first 5 elements
-       _ = element.content
-   ```
+   The PDF parser and the router catch every exception themselves, so their harnesses run inside
+   `surfaced_errors()` from `hidden_errors.py`, which raises what no damaged file explains
+
+2. **Keep each input cheap**: bound sizes and counts taken from the fuzz data, so a slow input is a real hang
 
 3. **Use Atheris Instrumentation**: Wrap imports for coverage-guided fuzzing
    ```python
@@ -243,7 +248,7 @@ python3 --version
 **Solution**:
 ```bash
 # Run with timeout
-timeout 60s python fuzz/fuzz_pdf_parser.py
+timeout 60s <repo>/.venv-fuzz/bin/python <repo>/fuzz/fuzz_pdf_parser.py
 ```
 
 ### Low Coverage
@@ -253,10 +258,10 @@ timeout 60s python fuzz/fuzz_pdf_parser.py
 **Solution**:
 ```bash
 # Increase fuzzing duration
-python fuzz/fuzz_pdf_parser.py -max_total_time=600
+<repo>/.venv-fuzz/bin/python <repo>/fuzz/fuzz_pdf_parser.py -max_total_time=600
 
 # Provide seed corpus directory
-python fuzz/fuzz_pdf_parser.py corpus_dir/
+<repo>/.venv-fuzz/bin/python <repo>/fuzz/fuzz_pdf_parser.py corpus_dir/
 ```
 
 ---

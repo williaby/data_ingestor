@@ -76,7 +76,7 @@ jobs:
             echo "✅ Fuzzers built and executed for 600 seconds"
             echo "📄 Document processing modules tested for edge cases"
             echo "🔐 Security vulnerabilities detection active"
-            echo "📊 Fuzzing harnesses: fuzz_pdf_parser, fuzz_document_router, fuzz_chunker"
+            echo "📊 Fuzzing harnesses: fuzz_pdf_parser, fuzz_document_router, fuzz_chunker, fuzz_docling_mapper"
           else
             echo "⚠️  Fuzzer build failed"
             echo "ℹ️  Check logs above for build errors"

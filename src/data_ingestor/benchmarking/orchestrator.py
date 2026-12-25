@@ -60,7 +60,7 @@ class BenchmarkOrchestrator:
 
     Example:
         >>> orchestrator = BenchmarkOrchestrator(
-        ...     datasets=["readoc", "doclaynet"],
+        ...     datasets=["doclaynet"],
         ...     parsers=["pymupdf", "pymupdf4llm"],
         ... )
         >>> results = orchestrator.run()
@@ -195,7 +195,7 @@ class BenchmarkOrchestrator:
             {
                 "metadata": {...},
                 "datasets": {
-                    "readoc": {
+                    "doclaynet": {
                         "parsers": {
                             "pymupdf": AggregatedMetrics,
                             ...

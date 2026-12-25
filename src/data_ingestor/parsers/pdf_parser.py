@@ -387,10 +387,15 @@ class PyMuPDFParser(BaseParser):
                                     )
                                     elements.append(element)
 
-                    # Extract images
-                    image_list = page.get_images()
-                    if image_list:
-                        warnings.append(f"Page {page_num + 1} contains {len(image_list)} images (not extracted)")
+                    # Extract images. They are only counted, so failing to list them must not lose the text:
+                    # PyMuPDF raises TypeError or RecursionError on some damaged image entries
+                    try:
+                        image_list = page.get_images()
+                    except Exception:
+                        warnings.append(f"Page {page_num + 1}: its images could not be listed")
+                    else:
+                        if image_list:
+                            warnings.append(f"Page {page_num + 1} contains {len(image_list)} images (not extracted)")
 
                 _report_gaps(pdf_doc, elements, metadata, warnings)
 

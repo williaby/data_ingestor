@@ -737,6 +737,8 @@ class TestReadingOrderIsOnlyReportedWhenMeasured:
         evaluator = _coco_ground_truth(tmp_path, pdf_path)
         document = Document(source_path=str(pdf_path), format=DocumentFormat.PDF, parser_used="PyMuPDF4LLMParser")
         parsed = PyMuPDF4LLMParser().parse(document)
+        assert parsed.success, parsed.error_message
+        assert parsed.elements
         document.elements = parsed.elements
 
         result = evaluator.evaluate_document(document, evaluator.load_ground_truth("page"))

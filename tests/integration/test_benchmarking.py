@@ -13,6 +13,7 @@ from data_ingestor.benchmarking.orchestrator import BenchmarkOrchestrator
 from data_ingestor.benchmarking.reporter import BenchmarkReporter
 from data_ingestor.benchmarking.runner import BenchmarkRunner
 from data_ingestor.cli.main import cli
+from data_ingestor.parsers.pdf_parser import MarkerParser
 
 
 @pytest.mark.integration
@@ -367,6 +368,7 @@ class TestBenchmarkCommandEndToEnd:
             (["-p", "pymupdf", "-p", "pymupdf4llmm"], "Unknown parser: pymupdf4llmm"),
             (["-d", "doclaynet", "-d", "pubtables"], "Cannot benchmark pubtables"),
             (["-o", "."], "names a directory"),
+            (["-p", "pymupdf", "-p", "marker"], "marker is not available"),
         ],
     )
     def test_a_run_that_cannot_finish_as_asked_never_starts(
@@ -379,6 +381,7 @@ class TestBenchmarkCommandEndToEnd:
         _write_doclaynet(tmp_path / "DocLayNet")
         parsed = []
         monkeypatch.setattr(BenchmarkRunner, "run_batch", lambda *args, **kwargs: parsed.append(args))
+        monkeypatch.setattr(MarkerParser, "health_check", lambda _: False)
         monkeypatch.chdir(tmp_path)
 
         result, output = self._run(tmp_path, *extra)

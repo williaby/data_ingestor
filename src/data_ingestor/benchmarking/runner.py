@@ -34,7 +34,7 @@ class BenchmarkRunner:
         >>> results = runner.run_batch(
         ...     document_files=pdf_files,
         ...     parser_name="pymupdf",
-        ...     evaluator=readoc_evaluator,
+        ...     evaluator=doclaynet_evaluator,
         ... )
     """
 
@@ -103,7 +103,7 @@ class BenchmarkRunner:
 
         Raises:
             ValueError: If the name is unknown
-            RuntimeError: If the parser cannot be initialized
+            RuntimeError: If the parser cannot be initialized or is not available
         """
         if parser_name not in self.available_parsers:
             raise ValueError(
@@ -111,9 +111,13 @@ class BenchmarkRunner:
             )
 
         try:
-            return self.available_parsers[parser_name](self.settings.get_parser_config(parser_name))
+            parser = self.available_parsers[parser_name](self.settings.get_parser_config(parser_name))
         except Exception as e:
             raise RuntimeError(f"Failed to initialize {parser_name}: {e}") from e
+        # MarkerParser builds without marker-pdf installed and only then turns every document down
+        if not parser.health_check():
+            raise RuntimeError(f"{parser_name} is not available: check that it is installed (see the log)")
+        return parser
 
     def _process_document(
         self,
@@ -171,7 +175,9 @@ class BenchmarkRunner:
             result = self._failure(doc_id, evaluator, e)
             # It failed on the page or read nothing: a miss, or failing would score better than trying
             parser_class = self.available_parsers[parser_name].__name__
+            scoring_start = time.time()
             result.metrics = self._scores_for_nothing(doc_file, doc_id, parser_class, evaluator)
+            result.evaluation_time = time.time() - scoring_start
             return result
 
         except Exception as e:
