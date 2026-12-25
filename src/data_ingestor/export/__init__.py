@@ -1,9 +1,11 @@
 """Export functionality for document output formats."""
 
 from data_ingestor.export.chunk_set import (
+    ChunkDirectoryBusyError,
     ConsentAction,
     build_chunk_set,
     build_withdrawn_chunk_set,
+    chunk_directory_lock,
     drop_stale_chunk_text,
     is_tax_return,
     reconcile_consent,
@@ -15,11 +17,13 @@ from data_ingestor.export.chunk_set import (
 from data_ingestor.export.exporter import DocumentExporter, OutputFormat
 
 __all__ = [
+    "ChunkDirectoryBusyError",
     "ConsentAction",
     "DocumentExporter",
     "OutputFormat",
     "build_chunk_set",
     "build_withdrawn_chunk_set",
+    "chunk_directory_lock",
     "drop_stale_chunk_text",
     "is_tax_return",
     "reconcile_consent",

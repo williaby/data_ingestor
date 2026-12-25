@@ -392,7 +392,7 @@ class _FileJob:
 def _chunk_one_file(settings: Settings, console: Console, output_dir: Path, job: _FileJob) -> None:
     """Chunk one local file with the labels given on the command line."""
     from data_ingestor.core.exceptions import ChunkingError
-    from data_ingestor.export import is_tax_return, write_chunk_set
+    from data_ingestor.export import ChunkDirectoryBusyError, chunk_directory_lock, is_tax_return, write_chunk_set
     from data_ingestor.pipeline.chunk_job import build_document_chunk_set, file_sha256
     from data_ingestor.pipeline.documents_sync import failure_reason
 
@@ -417,8 +417,11 @@ def _chunk_one_file(settings: Settings, console: Console, output_dir: Path, job:
             document_fields=document_fields,
             trace_id=job.trace_id,
         )
-        target = write_chunk_set(chunk_set, output_dir, file_mode=int(settings.chunks_file_mode, 8))
-    except (ConversionError, ChunkingError, OSError, ValueError) as exc:
+        # Locked for the write only: this command reads nothing from the directory, and holding it
+        # while the file converts would turn away a document store run.
+        with chunk_directory_lock(output_dir):
+            target = write_chunk_set(chunk_set, output_dir, file_mode=int(settings.chunks_file_mode, 8))
+    except (ConversionError, ChunkingError, ChunkDirectoryBusyError, OSError, ValueError) as exc:
         console.print(f"[bold red]Error:[/bold red] {exc}")
         sys.exit(1)
     except Exception as exc:
@@ -437,14 +440,19 @@ def _chunk_from_llc_manager(
 ) -> None:
     """Chunk the documents the document store lists, then report by document ID."""
     from data_ingestor.core.exceptions import ConfigurationError, DocumentSourceError
-    from data_ingestor.pipeline.documents_sync import sync_documents
+    from data_ingestor.export import ChunkDirectoryBusyError
+    from data_ingestor.pipeline.documents_sync import failure_reason, sync_documents
     from data_ingestor.sources import DocumentsApiClient
 
     try:
         with DocumentsApiClient.from_settings(settings) as client:
             report = sync_documents(client, settings, output_dir, updated_since=updated_since)
-    except (ConfigurationError, DocumentSourceError) as exc:
-        console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}")
+    except (ConfigurationError, DocumentSourceError, ChunkDirectoryBusyError) as exc:
+        console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}", soft_wrap=True)
+        sys.exit(1)
+    except OSError as exc:
+        # Per-document file errors are in the report; this is the directory or its lock.
+        console.print(f"[bold red]Error:[/bold red] cannot use the chunk directory: {escape(failure_reason(exc))}")
         sys.exit(1)
 
     for document_id, reason in report.unsupported:

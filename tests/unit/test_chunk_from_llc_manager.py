@@ -18,8 +18,8 @@ from click.testing import CliRunner, Result
 from data_ingestor.cli.main import cli
 from data_ingestor.conversion import ConversionResult
 from data_ingestor.core.exceptions import ConversionError, UnsupportedDocumentError
+from data_ingestor.export import ChunkDirectoryBusyError, chunk_directory_lock, stored_consent
 from data_ingestor.export import chunk_set as chunk_set_module
-from data_ingestor.export import stored_consent
 from data_ingestor.pipeline.documents_sync import SyncReport
 from tests.docling_fixtures import WordTokenizer, build_sample_docling_json
 from tests.documents_api_fake import (
@@ -1204,6 +1204,72 @@ def test_a_stored_tax_return_the_api_cannot_check_fails_the_run(
     assert doc["id"] in result.output
     assert "HTTP 500" in result.output
     assert stored_consent(out, doc["id"]) is True
+
+
+# --- one run at a time ----------------------------------------------------------------------
+
+
+def test_a_run_is_refused_while_another_is_using_the_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    api = FakeDocumentsApi([make_document(updated_at=T0)])
+    use_api(monkeypatch, api)
+    out = tmp_path / "out"
+
+    with chunk_directory_lock(out):
+        result = run(out)
+
+    assert result.exit_code == 1
+    assert "another chunk run is using" in result.output
+    assert "Traceback" not in result.output
+    assert api.requests == []
+    assert written(out) == set()
+
+
+def test_the_directory_stays_locked_for_the_whole_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    use_api(monkeypatch, FakeDocumentsApi([make_document(updated_at=T0), make_document(updated_at=T0)]))
+    out = tmp_path / "out"
+    refused: list[bool] = []
+
+    def second_run(_path: Path) -> None:
+        try:
+            with chunk_directory_lock(out):
+                refused.append(False)
+        except ChunkDirectoryBusyError:
+            refused.append(True)
+
+    pipeline.on_convert = second_run
+
+    assert run(out).exit_code == 0
+
+    assert refused == [True, True]
+    with chunk_directory_lock(out):  # released when the run ended
+        pass
+
+
+def test_an_unusable_chunk_directory_fails_the_run_without_a_traceback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    use_api(monkeypatch, FakeDocumentsApi([make_document(updated_at=T0)]))
+    (tmp_path / "file").write_text("not a directory", encoding="utf-8")
+
+    result = run(tmp_path / "file" / "out")
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
+    assert "cannot use the chunk directory" in result.output
+    assert pipeline.converted == []
 
 
 # --- configuration, options and API errors ---------------------------------------------

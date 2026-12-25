@@ -74,6 +74,8 @@ uv run data-ingestor chunk sample.pdf --document-id <uuid> --entity-id <uuid> --
 # checks consent on every tax return, whatever --updated-since says, and rewrites a withdrawn or
 # deleted tax return's chunk set without text. Exit status 1 means at least one document failed.
 # A document that can never be chunked (no pages to cite) is listed as unsupported, not failed.
+# Only one run can use an output directory at a time; a second one exits 1. The lock does not reach
+# across hosts, so schedule a single job for a directory that hosts share.
 # Each run ends with "Next --updated-since: <value>", the value to pass next time, after a failed run
 # too: it does not pass a failed document. The service stamps updated_at when a transaction starts, so
 # a row can commit after a later one was listed: the value is 5 minutes before the newest updated_at

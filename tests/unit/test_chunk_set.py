@@ -3,9 +3,11 @@
 import hashlib
 import json
 import logging
+import subprocess
 import sys
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -18,9 +20,11 @@ from data_ingestor.conversion import ConversionResult, docling_json_to_document
 from data_ingestor.core.exceptions import ChunkingError, ConversionError
 from data_ingestor.core.models import Chunk
 from data_ingestor.export import (
+    ChunkDirectoryBusyError,
     ConsentAction,
     build_chunk_set,
     build_withdrawn_chunk_set,
+    chunk_directory_lock,
     drop_stale_chunk_text,
     is_tax_return,
     reconcile_consent,
@@ -969,3 +973,72 @@ def test_drop_stale_chunk_text_replaces_a_set_that_is_not_json(tmp_path: Path) -
     stored = json.loads((tmp_path / f"{DOC_ID}.json").read_text(encoding="utf-8"))
     assert stored["chunks"] == []
     assert stored["sha256"] == DOC_META["sha256"]
+
+
+# --- one run at a time per chunk directory --------------------------------------------
+
+
+def test_a_second_lock_on_the_chunk_directory_is_refused_until_the_first_is_released(tmp_path: Path) -> None:
+    out = tmp_path / "chunks"
+    with chunk_directory_lock(out):
+        with pytest.raises(ChunkDirectoryBusyError, match="another chunk run"), chunk_directory_lock(out):
+            pass
+        assert stored_tax_return_ids(out) == []
+        assert list(out.glob("*.json")) == []
+    with chunk_directory_lock(out):
+        pass
+
+
+def test_a_killed_run_leaves_no_stale_lock(tmp_path: Path) -> None:
+    code = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "from data_ingestor.export import chunk_directory_lock\n"
+        "with chunk_directory_lock(Path(sys.argv[1])):\n"
+        "    print('locked', flush=True)\n"
+        "    time.sleep(120)\n"
+    )
+    command = [sys.executable, "-c", code, str(tmp_path)]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as child:  # noqa: S603
+        try:
+            assert child.stdout is not None
+            assert any(line.strip() == "locked" for line in child.stdout)  # imports may print first
+            with pytest.raises(ChunkDirectoryBusyError), chunk_directory_lock(tmp_path):
+                pass
+        finally:
+            child.kill()
+    with chunk_directory_lock(tmp_path):
+        pass
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_the_lock_needs_no_fcntl_on_windows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held: bool) -> None:
+    calls: list[int] = []
+
+    def locking(_fd: int, mode: int, _size: int) -> None:
+        calls.append(mode)
+        if held:
+            raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=locking))
+    monkeypatch.setitem(sys.modules, "fcntl", None)  # importing it now fails, as it does on Windows
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    if held:
+        with pytest.raises(ChunkDirectoryBusyError), chunk_directory_lock(tmp_path):
+            pass
+        assert calls == [2]
+    else:
+        with chunk_directory_lock(tmp_path):
+            assert calls == [2]
+        assert calls == [2, 0]
+
+
+def test_cli_chunk_refuses_a_directory_another_run_is_using(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_pipeline(monkeypatch)
+    out = tmp_path / "out"
+    with chunk_directory_lock(out):
+        result = CliRunner().invoke(cli, _chunk_args(_source(tmp_path), "--output-dir", str(out)))
+    assert result.exit_code == 1
+    assert "another chunk run" in result.output
+    assert list(out.glob("*.json")) == []

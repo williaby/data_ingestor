@@ -5,6 +5,7 @@ import os
 import tempfile
 import uuid
 from collections.abc import Callable, Iterable
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -14,6 +15,7 @@ from data_ingestor.core.config import Settings
 from data_ingestor.core.exceptions import DataIngestorError, DocumentNotFoundError, UnsupportedDocumentError
 from data_ingestor.export import (
     ConsentAction,
+    chunk_directory_lock,
     drop_stale_chunk_text,
     is_tax_return,
     reconcile_consent,
@@ -98,6 +100,8 @@ def sync_documents(
     withdrawal and deletion is on disk before the first file is converted: a conversion can take
     minutes, and a run can be stopped partway. The second converts and chunks what the first queued.
 
+    The run holds ``chunk_directory_lock`` on ``output_dir``, so two runs cannot overlap.
+
     Consent is checked again against the document's current record just before conversion and
     just before the chunk set is written, so consent withdrawn in between never reaches disk.
 
@@ -133,10 +137,31 @@ def sync_documents(
 
     Raises:
         DocumentSourceError: If a listing cannot be read completely
+        ChunkDirectoryBusyError: If another run is using ``output_dir``
+        OSError: If ``output_dir`` cannot be created or locked
     """
-    updated = client.list_documents(updated_since=updated_since)
-    tax_returns = client.list_documents(category=TAX_RETURNS_CATEGORY)
+    with ExitStack() as held:
+        # Locked before the listings when the directory exists. A first run has nothing stored to
+        # protect yet, so it locks after them and a run the service refuses leaves no directory.
+        existed = output_dir.is_dir()
+        if existed:
+            held.enter_context(chunk_directory_lock(output_dir))
+        updated = client.list_documents(updated_since=updated_since)
+        tax_returns = client.list_documents(category=TAX_RETURNS_CATEGORY)
+        if not existed:
+            held.enter_context(chunk_directory_lock(output_dir))
+        return _sync_listed(client, settings, output_dir, updated_since, updated, tax_returns)
 
+
+def _sync_listed(
+    client: DocumentsApiClient,
+    settings: Settings,
+    output_dir: Path,
+    updated_since: datetime | None,
+    updated: list[DocumentRecord],
+    tax_returns: list[DocumentRecord],
+) -> SyncReport:
+    """Run both passes over the two listings, with the chunk directory locked."""
     report = SyncReport(
         newest_updated_at=max((r.updated_at for r in updated), default=None),
         updated_since=updated_since,

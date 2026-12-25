@@ -311,6 +311,9 @@ Benchmarking (benchmarking/)
   is `DATA_INGESTOR_CHUNKS_FILE_MODE` (`644`). The command reads no consent record: it always writes
   `consent_on_file` false and refuses a tax-return category or document type, so use it on made-up
   documents. A partial docling-serve conversion is refused, not written.
+  One run at a time per output directory: `chunk_directory_lock` (`.chunk.lock` in it, released by the
+  operating system if the process dies) covers a whole document store run and the single-file write, and
+  a second run exits 1. It holds on one host; a directory shared between hosts needs a single scheduler.
   `reconcile_consent` rewrites a consent-withdrawn tax return's set with no chunks.
   `chunk --from-llc-manager` (`pipeline/documents_sync.py`, client in `sources/documents_api.py`) lists
   documents from the document store's HTTP API (`DATA_INGESTOR_LLC_MANAGER_URL`, key from
