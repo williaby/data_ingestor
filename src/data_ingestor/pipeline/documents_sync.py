@@ -24,7 +24,12 @@ from data_ingestor.export import (
     write_chunk_set,
 )
 from data_ingestor.pipeline.chunk_job import build_document_chunk_set
-from data_ingestor.sources import TAX_RETURNS_CATEGORY, DocumentRecord, DocumentsApiClient
+from data_ingestor.sources import (
+    TAX_RETURNS_CATEGORY,
+    DocumentRecord,
+    DocumentRecordError,
+    DocumentsApiClient,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -105,10 +110,14 @@ def sync_documents(
     Consent is checked again against the document's current record just before conversion and
     just before the chunk set is written, so consent withdrawn in between never reaches disk.
 
+    A listing with an invalid record is rejected whole, and stays so until the record is fixed.
+    Before the error is raised, every stored tax return is looked up and reconciled on its own.
+
     A document that can never be chunked as it stands is listed in ``unsupported``, not
     ``failed``: retrying it would not help, so it neither fails the run nor holds back the next
-    mark. A stored chunk set of it is kept only when it came from the same file and carries the
-    same entity and confidentiality flag (``drop_stale_chunk_text``).
+    mark. The text of its stored chunk set is kept only when it came from the same file and
+    carries the same entity and confidentiality flag, and it then takes the record's current
+    labels (``drop_stale_chunk_text``).
 
     A tax return that was deleted in the document store no longer appears in any listing and
     answers 404. In the first pass, every stored chunk set that is a tax return by its own fields
@@ -146,11 +155,33 @@ def sync_documents(
         existed = output_dir.is_dir()
         if existed:
             held.enter_context(chunk_directory_lock(output_dir))
-        updated = client.list_documents(updated_since=updated_since)
-        tax_returns = client.list_documents(category=TAX_RETURNS_CATEGORY)
+        try:
+            updated = client.list_documents(updated_since=updated_since)
+            tax_returns = client.list_documents(category=TAX_RETURNS_CATEGORY)
+        except DocumentRecordError as exc:
+            if not existed:
+                raise
+            checked = _check_stored_only(client, settings, output_dir)
+            msg = (
+                f"{exc.message}; stored tax returns were still checked one by one: "
+                f"withdrawn {len(checked.withdrawn)}, failed {len(checked.failed)}"
+            )
+            raise DocumentRecordError(msg) from exc
         if not existed:
             held.enter_context(chunk_directory_lock(output_dir))
         return _sync_listed(client, settings, output_dir, updated_since, updated, tax_returns)
+
+
+def _check_stored_only(client: DocumentsApiClient, settings: Settings, output_dir: Path) -> SyncReport:
+    """Reconcile each stored tax return from its own record, when a listing was rejected."""
+    # #CRITICAL: Security: one invalid record rejects its listing on every run until it is fixed,
+    # and that must not keep every other withdrawn or deleted return's text on disk
+    # #VERIFY: tests/unit/test_chunk_from_llc_manager.py::test_one_invalid_record_in_a_listing_does_not_keep_withdrawn_or_deleted_text
+    report = SyncReport()
+    sync = _Sync(client, settings, output_dir, report)
+    for document_id in stored_tax_return_ids(output_dir):
+        sync.guarded(document_id, sync.check_stored, document_id)
+    return report
 
 
 def _sync_listed(

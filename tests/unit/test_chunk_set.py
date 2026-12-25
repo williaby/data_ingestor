@@ -975,6 +975,17 @@ def test_drop_stale_chunk_text_replaces_a_set_that_is_not_json(tmp_path: Path) -
     assert stored["sha256"] == DOC_META["sha256"]
 
 
+def test_drop_stale_chunk_text_keeps_no_text_of_a_tax_return_without_consent(tmp_path: Path) -> None:
+    write_chunk_set(build_chunk_set(DOC_ID, _chunks(), "hybrid", document_fields=DOC_META), tmp_path)
+    fields = {**DOC_META, "category": "Tax Returns", "consent_on_file": False}
+
+    assert drop_stale_chunk_text(DOC_ID, fields, tmp_path) is True
+
+    stored = json.loads((tmp_path / f"{DOC_ID}.json").read_text(encoding="utf-8"))
+    assert stored["chunks"] == []
+    assert stored["category"] == "Tax Returns"
+
+
 # --- one run at a time per chunk directory --------------------------------------------
 
 

@@ -626,12 +626,14 @@ def drop_stale_chunk_text(
     """Remove stored text that is out of date for a document that can no longer be chunked.
 
     No new set will replace an older one for such a document. A stored set made from the same
-    file, for the same entity and with the same confidentiality flag still describes it and is
-    kept, so a converter change or fault cannot erase good text. Otherwise the text is from an
-    older file or carries the wrong access fields, and the set is replaced by one with the
-    current fields and no chunks. A stored set that is not valid JSON is replaced too.
+    file, for the same entity and with the same confidentiality flag still describes it: its
+    text is kept, so a converter change or fault cannot erase good text, and it takes the
+    record's current document fields. Otherwise the text is from an older file or carries the
+    wrong access fields, and the set is replaced by one with the current fields and no chunks.
+    A stored set that is not valid JSON is replaced too.
 
-    The caller must have checked consent: a tax return's ``consent_on_file`` is written as given.
+    The caller must have checked consent: ``consent_on_file`` is written as given, and a tax
+    return without it keeps no text.
 
     # #CRITICAL: Security: text must not stay readable under an entity or confidentiality flag the
     # document no longer has, or stand for a file that has been replaced
@@ -644,7 +646,7 @@ def drop_stale_chunk_text(
         file_mode: Permission bits of the replacement file; see ``DEFAULT_FILE_MODE``
 
     Returns:
-        True when a stored set was replaced
+        True when the stored text was removed
 
     Raises:
         ChunkingError: If the document ID is not a UUID
@@ -658,11 +660,25 @@ def drop_stale_chunk_text(
         stored: object = _read_json(path)
     except (ValueError, RecursionError):
         stored = None
-    if isinstance(stored, dict) and (
-        stored.get("chunks") == [] or all(stored.get(key) == document_fields.get(key) for key in _TEXT_OWNER_FIELDS)
-    ):
-        return False
     values = _document_values(document_fields, strict=False)
+    if isinstance(stored, dict):
+        chunks = stored.get("chunks")
+        if chunks == []:
+            return False
+        if (
+            isinstance(chunks, list)
+            and all(isinstance(chunk, dict) for chunk in chunks)
+            and all(stored.get(key) == document_fields.get(key) for key in _TEXT_OWNER_FIELDS)
+            and (values["consent_on_file"] or not is_tax_return(values))
+        ):
+            # #CRITICAL: Security: the stored labels say whether deleting the document later removes
+            # the text (``stored_tax_return_ids``), so kept text must not keep old ones
+            # #VERIFY: tests/unit/test_chunk_from_llc_manager.py::test_text_kept_for_an_unsupported_document_takes_the_current_labels
+            entries = [{**chunk, **values} for chunk in chunks]
+            relabelled = {**stored, **values, "document_id": document_id, "chunks": entries}
+            if relabelled != stored:
+                write_chunk_set(relabelled, output_dir, file_mode=file_mode)
+            return False
     trace_id = _resolve_trace_id(document_id, None)
     empty = _set_header(document_id, trace_id, DEFAULT_CHUNK_STRATEGY, values, [])
     write_chunk_set(empty, output_dir, file_mode=file_mode)

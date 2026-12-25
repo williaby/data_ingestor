@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 import pytest
+import tiktoken
 from click.testing import CliRunner, Result
 
 from data_ingestor.cli.main import cli
@@ -83,6 +84,9 @@ def pipeline(monkeypatch: pytest.MonkeyPatch) -> Pipeline:
 @pytest.fixture
 def scratch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A private temp directory, so a test can check nothing is left behind."""
+    # tiktoken downloads its vocabulary into the temp directory on first use; load it before the
+    # redirect, or a test that happens to run first in its process finds the download left behind
+    tiktoken.get_encoding("cl100k_base")
     directory = tmp_path / "scratch"
     directory.mkdir()
     monkeypatch.setenv("TMPDIR", str(directory))
@@ -591,6 +595,31 @@ def test_an_unsupported_document_keeps_the_text_made_from_the_same_file(
     assert result.exit_code == 0, result.output
     assert load(out, doc["id"])["chunks"]
     assert "was removed" not in result.output
+
+
+def test_text_kept_for_an_unsupported_document_takes_the_current_labels(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    # the stored labels decide whether deleting the document later removes its text
+    out = tmp_path / "out"
+    labels = {"category": "Tax Returns", "document_type": "tax_return", "consent_on_file": True, "title": "Renamed"}
+
+    api, doc, result = chunked_then_unsupported(monkeypatch, pipeline, out, **labels)
+
+    assert result.exit_code == 0, result.output
+    data = load(out, doc["id"])
+    assert data["chunks"]  # the same file, so the text still describes it
+    for entry in (data, *data["chunks"]):
+        assert {key: entry[key] for key in labels} == labels
+    pipeline.converted.clear()
+    assert run(out, "--updated-since", "2026-04-01").exit_code == 0
+    assert pipeline.converted == []  # consented and unchanged, so not converted on every run
+    api.delete(doc["id"])
+    assert run(out).exit_code == 0
+    assert load(out, doc["id"])["chunks"] == []
 
 
 def test_an_unsupported_tax_return_keeps_its_consent_and_is_not_converted_again(
@@ -1242,6 +1271,40 @@ def test_a_stored_tax_return_the_api_cannot_check_fails_the_run(
     assert doc["id"] in result.output
     assert "HTTP 500" in result.output
     assert stored_consent(out, doc["id"]) is True
+
+
+# --- one bad record in a listing ------------------------------------------------------------
+
+
+def test_one_invalid_record_in_a_listing_does_not_keep_withdrawn_or_deleted_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    withdrawn = make_tax_return(consent_on_file=True, updated_at=T0)
+    deleted = make_tax_return(consent_on_file=True, updated_at=T0)
+    garbled = make_tax_return(consent_on_file=True, updated_at=T0)
+    api = FakeDocumentsApi([withdrawn, deleted, garbled])
+    use_api(monkeypatch, api)
+    out = tmp_path / "out"
+    write_consented_set(out, withdrawn)
+    api.set_consent(withdrawn["id"], False)
+    api.delete(deleted["id"])
+    garbled["consent_on_file"] = "false"  # not a boolean, so the client rejects the record
+    api.add(make_document(updated_at=T0))
+    pipeline.converted.clear()
+
+    result = run(out)
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
+    assert "failed validation" in result.output
+    assert "withdrawn 2, failed 1" in result.output.replace("\n", " ")
+    assert load(out, withdrawn["id"])["chunks"] == []
+    assert load(out, deleted["id"])["chunks"] == []
+    assert load(out, garbled["id"])["chunks"]  # its own record cannot be read, so it is only reported
+    assert pipeline.converted == []
 
 
 # --- one run at a time ----------------------------------------------------------------------

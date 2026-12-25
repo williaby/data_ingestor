@@ -52,6 +52,14 @@ _MIME_EXTENSIONS = {
 _FALLBACK_EXTENSION = ".bin"
 
 
+class DocumentRecordError(DocumentSourceError):
+    """The service answered, but with a document record that failed validation.
+
+    Told apart from other failures because the service is reachable and one record is bad, so
+    looking other documents up one by one still works.
+    """
+
+
 class DocumentRecord(BaseModel):
     """One document's metadata as the documents API serves it (the cross-service contract).
 
@@ -302,7 +310,7 @@ class DocumentsApiClient:
         except ValidationError:
             # The validation error would repeat field values, so it is not chained or shown.
             msg = "documents API returned a document record that failed validation"
-            raise DocumentSourceError(msg) from None
+            raise DocumentRecordError(msg) from None
 
     # -- reading documents ---------------------------------------------------------
 
