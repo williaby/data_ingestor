@@ -228,6 +228,8 @@ class _Sync:
         self._report = report
         self._file_mode = int(settings.chunks_file_mode, 8)
         self.pending: list[DocumentRecord] = []  # what the second pass converts
+        self._dropped: set[str] = set()  # documents whose out-of-date text this run removed
+        self._behind: set[str] = set()  # documents whose stored set could not be brought up to date
         self._chunker: HybridDocumentChunker | None = None
         self._updated_at: dict[str, datetime] = {}
 
@@ -244,7 +246,7 @@ class _Sync:
             # their consent check; an error type nobody planned for must not end the run
             # #VERIFY: tests/unit/test_chunk_from_llc_manager.py::test_an_unexpected_error_in_one_document_does_not_stop_later_withdrawals
             logger.warning("Failed %s: %s", document_id, type(exc).__name__)
-            self._report.failed.append((document_id, failure_reason(exc)))
+            self._report.failed.append((document_id, f"{failure_reason(exc)}{self._note(document_id)}"))
             self._report.failed_updated_at.append(self._updated_at.get(document_id))
 
     # -- consent ---------------------------------------------------------------------
@@ -259,6 +261,34 @@ class _Sync:
             )
         except OSError as exc:
             raise _withdrawal_failed(exc) from exc
+
+    def _follow_record(self, record: DocumentRecord, sha256: str | None = None) -> None:
+        """Bring the stored set up to the record without waiting for a conversion to succeed."""
+        document_id = str(record.id)
+        # #CRITICAL: Security: a conversion can fail on every run, so text must not stay readable
+        # meanwhile under an entity, confidentiality flag or file the document no longer has
+        # #VERIFY: tests/unit/test_chunk_from_llc_manager.py::test_a_failed_conversion_does_not_leave_text_under_labels_the_document_no_longer_has
+        try:
+            dropped = drop_stale_chunk_text(
+                document_id,
+                record.document_fields(sha256),
+                self._output_dir,
+                file_mode=self._file_mode,
+            )
+        except OSError as exc:
+            # The document is still converted: its write replaces a file that could not be read.
+            # A run that does not get that far says so with the failure.
+            logger.warning("Stored set of %s not brought up to date: %s", document_id, type(exc).__name__)
+            self._behind.add(document_id)
+            return
+        if dropped:
+            self._dropped.add(document_id)
+
+    def _note(self, document_id: str) -> str:
+        """Say what happened to the stored set of a document this run could not chunk."""
+        if document_id in self._behind:
+            return "; its stored chunk set could not be brought up to date"
+        return "; its stored text was out of date and was removed" if document_id in self._dropped else ""
 
     def _settled(self, action: ConsentAction, document_id: str) -> bool:
         """Note a terminal consent outcome; True when the document needs no chunking."""
@@ -306,7 +336,9 @@ class _Sync:
         action = self._reconcile(listed)
         if self._settled(action, document_id):
             return
-        if not in_updated and action is not ConsentAction.CHUNK:
+        self._follow_record(listed)
+        out_of_date = document_id in self._dropped or document_id in self._behind
+        if not in_updated and action is not ConsentAction.CHUNK and not out_of_date:
             self._report.unchanged.append(document_id)
             return
         self.pending.append(listed)
@@ -320,6 +352,7 @@ class _Sync:
             return
         if self._settled(self._reconcile(current), document_id):
             return
+        self._follow_record(current)
         converted = self._convert(current)
         if converted is None:
             self._vanished(None, listed)
@@ -337,20 +370,22 @@ class _Sync:
             return
         sha256 = fields["sha256"]
         if latest.updated_at != current.updated_at or latest.document_fields(sha256) != fields:
+            self._follow_record(latest)
             msg = "the record changed while the file was converted; it will be retried next run"
             raise DataIngestorError(msg)
         if isinstance(outcome, UnsupportedDocumentError):
             self._set_aside(document_id, fields, outcome)
             return
         write_chunk_set(outcome, self._output_dir, file_mode=self._file_mode)
+        self._behind.discard(document_id)
         self._report.chunked.append(document_id)
 
     def _set_aside(self, document_id: str, fields: dict[str, Any], why: UnsupportedDocumentError) -> None:
         """Report a document that can never be chunked, removing any out-of-date stored text."""
-        dropped = drop_stale_chunk_text(document_id, fields, self._output_dir, file_mode=self._file_mode)
-        note = "; its stored text was out of date and was removed" if dropped else ""
+        if drop_stale_chunk_text(document_id, fields, self._output_dir, file_mode=self._file_mode):
+            self._dropped.add(document_id)
         logger.info("Unsupported %s", document_id)
-        self._report.unsupported.append((document_id, f"{why}{note}"))
+        self._report.unsupported.append((document_id, f"{why}{self._note(document_id)}"))
 
     def _shared_chunker(self) -> "HybridDocumentChunker":
         # Built on first use and kept: loading the tokenizer takes longer than chunking a document
@@ -376,7 +411,10 @@ class _Sync:
                 if self._client.get_document(current.id) is None:
                     return None
                 raise
-            if current.sha256 is not None and current.sha256 != downloaded.sha256:
+            if current.sha256 is None:
+                # only the download can say that the file was replaced
+                self._follow_record(current, downloaded.sha256)
+            elif current.sha256 != downloaded.sha256:
                 msg = "the file changed after its record was read; it will be retried next run"
                 raise DataIngestorError(msg)
             fields = current.document_fields(downloaded.sha256)

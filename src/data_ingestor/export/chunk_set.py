@@ -626,14 +626,16 @@ def drop_stale_chunk_text(
     *,
     file_mode: int = DEFAULT_FILE_MODE,
 ) -> bool:
-    """Remove stored text that is out of date for a document that can no longer be chunked.
+    """Remove stored text that is out of date for a document that has no new set to replace it.
 
-    No new set will replace an older one for such a document. A stored set made from the same
+    Used for a document that can never be chunked, and before a conversion, which can fail on
+    every run, so the stored set never waits for a success to follow the record. A stored set made from the same
     file, for the same entity and with the same confidentiality flag still describes it: its
     text is kept, so a converter change or fault cannot erase good text, and it takes the
     record's current document fields. Otherwise the text is from an older file or carries the
     wrong access fields, and the set is replaced by one with the current fields and no chunks.
-    A stored set that is not valid JSON is replaced too.
+    A stored set that is not valid JSON is replaced too. A set that already has no text takes the
+    current labels, keeps its hash, and never gains consent.
 
     The caller must have checked consent: ``consent_on_file`` is written as given, and a tax
     return without it keeps no text.
@@ -644,7 +646,8 @@ def drop_stale_chunk_text(
 
     Args:
         document_id: Document UUID
-        document_fields: Current document-level values, with the hash of the file as it is now
+        document_fields: Current document-level values. A null ``sha256`` means the file's hash is
+            not known, so it is not compared and the stored one is kept
         output_dir: Chunk-set directory
         file_mode: Permission bits of the replacement file; see ``DEFAULT_FILE_MODE``
 
@@ -664,14 +667,22 @@ def drop_stale_chunk_text(
     except (ValueError, RecursionError):
         stored = None
     values = _document_values(document_fields, strict=False)
+    had_text = True
     if isinstance(stored, dict):
         chunks = stored.get("chunks")
+        # A null hash means the file was not read, so the stored one is still the best known. A set
+        # with no text keeps its hash too: there is no text for a new one to describe.
+        if (values["sha256"] is None or chunks == []) and isinstance(stored.get("sha256"), str):
+            values["sha256"] = stored["sha256"]
         if chunks == []:
-            return False
-        if (
+            # No text to judge, but the labels still say who may see that the document exists. A set
+            # that does not say "consented" is never made to, or it would not be chunked again.
+            had_text = False
+            values["consent_on_file"] = values["consent_on_file"] and stored.get("consent_on_file") is True
+        elif (
             isinstance(chunks, list)
             and all(isinstance(chunk, dict) for chunk in chunks)
-            and all(stored.get(key) == document_fields.get(key) for key in _TEXT_OWNER_FIELDS)
+            and all(stored.get(key) == values[key] for key in _TEXT_OWNER_FIELDS)
             and (values["consent_on_file"] or not is_tax_return(values))
         ):
             # #CRITICAL: Security: the stored labels say whether deleting the document later removes
@@ -684,9 +695,11 @@ def drop_stale_chunk_text(
             return False
     trace_id = _resolve_trace_id(document_id, None)
     empty = _set_header(document_id, trace_id, DEFAULT_CHUNK_STRATEGY, values, [])
-    write_chunk_set(empty, output_dir, file_mode=file_mode)
-    logger.info("Removed out-of-date chunk text: %s", document_id)
-    return True
+    if had_text or empty != stored:
+        write_chunk_set(empty, output_dir, file_mode=file_mode)
+    if had_text:
+        logger.info("Removed out-of-date chunk text: %s", document_id)
+    return had_text
 
 
 def _fsync_directory(directory: Path) -> None:

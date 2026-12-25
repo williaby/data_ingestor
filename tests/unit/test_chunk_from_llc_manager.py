@@ -573,6 +573,204 @@ def test_a_time_without_a_zone_among_zoned_ones_does_not_stop_the_run(
     assert next_mark(result) == "2026-03-01T12:55:00+00:00"
 
 
+# --- stored text of a document that could not be converted this time --------------------
+
+ANOTHER_ENTITY = "22222222-2222-4222-8222-222222222222"
+
+
+def chunked_then_failing(
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    out: Path,
+    changes: dict[str, Any],
+    **first: Any,
+) -> tuple[FakeDocumentsApi, dict[str, Any], Result]:
+    """Chunk a document, change its record, and run again with the conversion failing."""
+    doc = make_document(updated_at=T0, is_confidential=False, **first)
+    api = FakeDocumentsApi([doc])
+    use_api(monkeypatch, api)
+    assert run(out).exit_code == 0
+    assert load(out, doc["id"])["chunks"]
+    doc.update(changes)
+    pipeline.errors[doc["id"]] = ConversionError("synthetic conversion failure")
+    return api, doc, run(out)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"_content": b"a new upload", "sha256": hashlib.sha256(b"a new upload").hexdigest()},
+        {"is_confidential": True},
+        {"entity_id": ANOTHER_ENTITY},
+    ],
+    ids=["new-file", "now-confidential", "moved-entity"],
+)
+def test_a_failed_conversion_does_not_leave_text_under_labels_the_document_no_longer_has(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+    changes: dict[str, Any],
+) -> None:
+    out = tmp_path / "out"
+
+    _api, doc, result = chunked_then_failing(monkeypatch, pipeline, out, changes)
+
+    assert result.exit_code == 1
+    assert "synthetic conversion failure; its stored text was out of date and was removed" in result.output
+    data = load(out, doc["id"])
+    assert data["chunks"] == []
+    assert data["total_chunks"] == 0
+    assert data["entity_id"] == doc["entity_id"]
+    assert data["is_confidential"] is doc["is_confidential"]
+
+
+@pytest.mark.parametrize("sha256_listed", [True, False], ids=["hash-listed", "no-hash-listed"])
+def test_a_failed_conversion_keeps_the_text_of_the_same_file_and_applies_the_current_labels(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+    sha256_listed: bool,
+) -> None:
+    out = tmp_path / "out"
+    labels = {"category": "Tax Returns", "document_type": "tax_return", "consent_on_file": True}
+    first = {} if sha256_listed else {"sha256": None}
+
+    api, doc, result = chunked_then_failing(monkeypatch, pipeline, out, labels, **first)
+
+    assert result.exit_code == 1
+    assert "was removed" not in result.output
+    data = load(out, doc["id"])
+    assert data["chunks"]
+    assert data["sha256"] == hashlib.sha256(doc["_content"]).hexdigest()
+    for entry in (data, *data["chunks"]):
+        assert {key: entry[key] for key in labels} == labels
+    api.delete(doc["id"])
+    run(out)
+    assert load(out, doc["id"])["chunks"] == []  # deleting it now removes the text, as for any tax return
+
+
+def test_a_replaced_file_with_no_listed_hash_does_not_keep_the_old_text_when_conversion_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    # only the download says the file is different
+    out = tmp_path / "out"
+
+    _api, doc, result = chunked_then_failing(
+        monkeypatch,
+        pipeline,
+        out,
+        {"_content": b"a new upload", "title": "New file title"},
+        sha256=None,
+    )
+
+    assert result.exit_code == 1
+    assert "its stored text was out of date and was removed" in result.output
+    assert load(out, doc["id"])["chunks"] == []
+
+
+def test_an_emptied_unsupported_document_with_no_listed_hash_still_states_its_hash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    doc = make_document(updated_at=T0, is_confidential=False, sha256=None)
+    use_api(monkeypatch, FakeDocumentsApi([doc]))
+    out = tmp_path / "out"
+    assert run(out).exit_code == 0
+    doc["entity_id"] = ANOTHER_ENTITY
+    pipeline.errors[doc["id"]] = UnsupportedDocumentError(NO_PAGES)
+
+    assert run(out).exit_code == 0
+
+    data = load(out, doc["id"])
+    assert data["chunks"] == []
+    assert data["sha256"] == hashlib.sha256(doc["_content"]).hexdigest()
+
+
+def test_an_emptied_set_keeps_following_the_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    # the labels on a set with no text still say which entity may see that the document exists
+    out = tmp_path / "out"
+    _api, doc, _result = chunked_then_failing(monkeypatch, pipeline, out, {"entity_id": ANOTHER_ENTITY})
+    third = "33333333-3333-4333-8333-333333333333"
+    doc.update({"entity_id": third, "is_confidential": True, "title": "Renamed again"})
+
+    result = run(out)
+
+    assert result.exit_code == 1
+    assert "was removed" not in result.output  # there was no text left to remove
+    data = load(out, doc["id"])
+    assert (data["entity_id"], data["is_confidential"], data["title"]) == (third, True, "Renamed again")
+    assert data["chunks"] == []
+
+
+def test_following_the_record_never_turns_a_withdrawn_set_into_a_consented_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    # a text-free set that said "consented" would be taken as up to date and never chunked again
+    doc = make_tax_return(consent_on_file=True, updated_at=T0)
+    api = FakeDocumentsApi([doc])
+    use_api(monkeypatch, api)
+    out = tmp_path / "out"
+    write_consented_set(out, doc)
+    api.set_consent(doc["id"], False)
+    assert run(out).exit_code == 0
+    api.set_consent(doc["id"], True)
+    pipeline.errors[doc["id"]] = ConversionError("synthetic conversion failure")
+    assert run(out).exit_code == 1
+    assert stored_consent(out, doc["id"]) is False
+    del pipeline.errors[doc["id"]]
+
+    assert run(out, "--updated-since", "2026-04-01").exit_code == 0
+
+    assert load(out, doc["id"])["chunks"]
+
+
+@pytest.mark.parametrize("converts", [True, False], ids=["converts", "fails"])
+def test_a_stored_set_that_cannot_be_read_does_not_stop_the_document_being_chunked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+    converts: bool,
+) -> None:
+    out = tmp_path / "out"
+    doc = make_document(updated_at=T0, is_confidential=False)
+    use_api(monkeypatch, FakeDocumentsApi([doc]))
+    assert run(out).exit_code == 0
+    read = chunk_set_module._read_json
+
+    def unreadable(path: Path) -> object:
+        if path.stem == doc["id"]:
+            raise PermissionError(13, "synthetic")
+        return read(path)
+
+    monkeypatch.setattr(chunk_set_module, "_read_json", unreadable)
+    doc["title"] = "Renamed"
+    if not converts:
+        pipeline.errors[doc["id"]] = ConversionError("synthetic conversion failure")
+
+    result = run(out)
+
+    monkeypatch.setattr(chunk_set_module, "_read_json", read)
+    assert result.exit_code == (0 if converts else 1), result.output
+    assert ("its stored chunk set could not be brought up to date" in result.output) is not converts
+    assert load(out, doc["id"])["title"] == ("Renamed" if converts else "Synthetic Operating Agreement")
+
+
 # --- documents that can never be chunked -----------------------------------------------
 
 NO_PAGES = "the document has no pages"
@@ -995,7 +1193,13 @@ def test_a_record_that_changed_during_conversion_is_not_written_and_is_retried(
 
     assert result.exit_code == 1
     assert f"{doc['id']}: the record changed while the file was converted" in result.output
-    assert (out / f"{doc['id']}.json").read_bytes() == before  # nothing built from the old record
+    if {"is_confidential", "entity_id"} & changes.keys():
+        data = load(out, doc["id"])  # the old text must not wait for the next run to leave the old labels
+        assert data["chunks"] == []
+        assert data["is_confidential"] is doc["is_confidential"]
+        assert data["entity_id"] == doc["entity_id"]
+    else:
+        assert (out / f"{doc['id']}.json").read_bytes() == before  # nothing built from the old record
     pipeline.on_convert = None
     retried = run(out)
     assert retried.exit_code == 0, retried.output

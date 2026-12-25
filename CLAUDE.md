@@ -325,7 +325,9 @@ Benchmarking (benchmarking/)
   the whole Tax Returns category and reconciles consent for each, and consent is re-read from the
   current record before conversion and again before the write. It exits 1 if any document failed (one
   that can never be chunked is reported as unsupported instead, and its stored set keeps its text only
-  when the file, entity and confidentiality flag are unchanged). The
+  when the file, entity and confidentiality flag are unchanged). The same rule runs before any
+  conversion, so a conversion that keeps failing cannot leave text readable under an entity,
+  confidentiality flag or file the document no longer has; a matching set takes the current labels. The
   single-file options and `FILE_PATH` are refused with this flag. A listing is read again once when a
   page's total differs from page 1's or the rows read do not match that total (an edit mid-paging can
   skip a row), then fails the run.
