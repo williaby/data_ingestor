@@ -1,5 +1,6 @@
 """Document router for selecting appropriate parsers."""
 
+import copy
 import hashlib
 import logging
 from pathlib import Path
@@ -260,7 +261,8 @@ class DocumentRouter:
                     parsed = {key: value for key, value in result.metadata.items() if key not in caller}
                     if result.warnings:
                         parsed["parser_warnings"] = list(result.warnings)
-                    document.parsed_metadata = parsed
+                    # A copy, so that a list or dict the caller then changes in place is seen as changed
+                    document.parsed_metadata = copy.deepcopy(parsed)
                     document.metadata = {**caller, **parsed}
 
                     return result

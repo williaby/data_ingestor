@@ -7,7 +7,7 @@ import unicodedata
 from collections import Counter
 from contextlib import closing
 from functools import lru_cache
-from itertools import chain, pairwise
+from itertools import chain
 from pathlib import Path
 from typing import Any, cast
 
@@ -95,6 +95,11 @@ def _letters(text: str) -> str:
     return "".join(filter(str.isalnum, plain))
 
 
+def _table_letters(markdown: str) -> str:
+    """The letters of a table, read cell by cell, so that no link target is read across two of them."""
+    return "".join(map(_letters, markdown.split("|")))
+
+
 def _text_layer_lines(page: fitz.Page) -> list[list[str]]:
     """The lines with letters or digits of each text block of a page.
 
@@ -132,56 +137,44 @@ def _unmatched_lines(blocks: list[list[str]], kept: str) -> list[list[str]]:
     return [[line for n, line in enumerate(block) if (b, n) not in matched] for b, block in enumerate(blocks)]
 
 
-def _merged_cell_copies(page: fitz.Page) -> Counter[str]:
-    """The letters that a page's table markdown holds but the page does not.
+def _without_copies(page: fitz.Page, found: list[DocumentElement], printed: str) -> str:
+    """The printed letters of a page, without what its tables print that is not on the page.
 
     pymupdf4llm prints a page's tables with PyMuPDF, which fills a cell covered by a merged one with
     the text left of it or above it, and names a column without a heading "Col" and its number. These
-    would stand in for lost text.
+    copies are not on the page, so they must not stand in for a line that the markdown lacks. Each
+    printed table is exchanged, as a whole, for the same table printed without them: a single cell
+    cannot be told apart, as its text may hold a bar and may be read differently as a heading.
     """
-    letters: Counter[str] = Counter()
+    tables = [element.content for element in found if element.element_type == ElementType.TABLE]
+    cells = Counter(_letters(cell) for table in tables for cell in table.split("|"))
+    # A copy is a second cell with the same text, so the tables are searched only if there is one. The
+    # copy of a heading that runs over two lines can have the text in another order
+    if not (
+        any(letters and (count > 1 or letters.startswith("col")) for letters, count in cells.items())
+        or any("<br>" in table.split("\n", 1)[0] for table in tables)
+    ):
+        return printed
     # The tables pymupdf4llm prints: found the same way, and none with a single row or column
+    swaps: list[tuple[str, str]] = []  # what each table printed, and what it should have
     for table in page.find_tables(strategy="lines_strict").tables:
         if table.row_count < 2 or table.col_count < 2:
             continue
-        rows = table.extract()
-        covered = [(j, i) for j, row in enumerate(rows) for i, text in enumerate(row) if text is None]
-        # Filled as PyMuPDF does it: along each row, then down each column
-        for row in rows:
-            for i in range(1, len(row)):
-                if row[i] is None:
-                    row[i] = row[i - 1]
-        for upper, lower in pairwise(rows):
-            for i, text in enumerate(lower):
-                if text is None:
-                    lower[i] = upper[i]
-        first = 0 if table.header.external else 1  # otherwise the first row is printed from the headings
-        letters.update(_letters(rows[j][i] or "") for j, i in covered if j >= first)
-        letters.update(f"col{i + 1}" for i, name in enumerate(table.header.names) if not name)
-    return letters
-
-
-def _kept_letters(page: fitz.Page, found: list[DocumentElement]) -> str:
-    """The letters of a page's elements, without what its tables print that is not on the page."""
-    cells = Counter(
-        _letters(cell)
-        for element in found
-        if element.element_type == ElementType.TABLE
-        for cell in element.content.split("|")
-    )
-    # A copy is a second cell with the same text, so the tables are searched only if there is one
-    doubled = any(letters and (count > 1 or letters.startswith("col")) for letters, count in cells.items())
-    wanted = cells - _merged_cell_copies(page) if doubled else cells
-    parts: list[str] = []
-    for element in found:
-        if element.element_type != ElementType.TABLE:
-            parts.append(_letters(element.content))
-            continue
-        for letters in map(_letters, element.content.split("|")):
-            if wanted[letters] > 0:  # the first ones stay, which is where the text was read
-                wanted[letters] -= 1
-                parts.append(letters)
-    return "".join(parts)
+        filled = on_page = _table_letters(table.to_markdown())
+        names = table.header.names
+        if not all(names) or any(cell is None for row in table.rows for cell in row.cells):
+            headings = _table_letters("|".join(name or f"Col{i + 1}" for i, name in enumerate(names)))
+            unfilled = _table_letters(table.to_markdown(fill_empty=False))[len(headings) :]
+            on_page = _table_letters("|".join(name or "" for name in names)) + unfilled
+        swaps.append((filled, on_page))
+    # A short table can read like a part of a longer one. The longest are placed first, and each keeps
+    # its place as a character that no letters match until all are placed
+    swaps.sort(key=lambda swap: len(swap[0]), reverse=True)
+    for place, (filled, _) in enumerate(swaps):
+        printed = printed.replace(filled, chr(0xE000 + place), 1)
+    for place, (_, on_page) in enumerate(swaps):
+        printed = printed.replace(chr(0xE000 + place), on_page)
+    return printed
 
 
 def _left_out_elements(page: fitz.Page, page_number: int, found: list[DocumentElement]) -> list[DocumentElement]:
@@ -201,10 +194,15 @@ def _left_out_elements(page: fitz.Page, page_number: int, found: list[DocumentEl
     """
     blocks = _text_layer_lines(page)
     layer = Counter(_letters("".join(chain.from_iterable(blocks))))
-    kept = _kept_letters(page, found)
+    printed = "".join(
+        (_table_letters if element.element_type == ElementType.TABLE else _letters)(element.content)
+        for element in found
+    )
+    kept = _without_copies(page, found, printed)
     missing = _unmatched_lines(blocks, kept)
-    # A line that only moved, as between table cells, is neither short of letters nor has an unknown word
-    unknown = any(_letters(word) not in kept for line in chain.from_iterable(missing) for word in line.split())
+    # A line that only moved, as between table cells, is neither short of letters nor has an unknown word.
+    # A copy may be the only place that has a word of a heading in the page's order
+    unknown = any(_letters(word) not in printed for line in chain.from_iterable(missing) for word in line.split())
     if not (unknown or layer - Counter(kept)):
         return []
     return [

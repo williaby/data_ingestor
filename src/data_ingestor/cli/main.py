@@ -77,7 +77,12 @@ def cli(ctx: click.Context, debug: bool) -> None:
     help="Output format (both exports JSON and Markdown)",
 )
 @click.option("--chunk-size", type=int, default=1000, help="Chunk size in tokens")
-@click.option("--chunk-overlap", type=int, default=200, help="Chunk overlap in tokens")
+@click.option(
+    "--chunk-overlap",
+    type=int,
+    default=None,
+    help="Chunk overlap in tokens  [default: 200, or a fifth of a smaller --chunk-size]",
+)
 @click.option(
     "--chunking-strategy",
     type=click.Choice(["basic", "by_title"]),
@@ -93,7 +98,7 @@ def process(
     output: str | None,
     format: str,
     chunk_size: int,
-    chunk_overlap: int,
+    chunk_overlap: int | None,
     chunking_strategy: str,
     combine_under: int | None,
     include_chunks: bool,
@@ -190,21 +195,16 @@ def process(
         if output:
             output_format = OutputFormat(format)
 
-            # Handle special case for include_chunks in markdown
-            if format == "markdown" and include_chunks:
-                markdown_content = exporter.to_markdown(document, include_chunks=True)
-                Path(output).write_text(markdown_content, encoding="utf-8")
+            exporter.export(document, output_format, output, include_chunks=include_chunks)
+
+            if format == "both":
+                json_path, markdown_path = exporter.both_paths(output)
+                console.print(f"\n[bold green]✓[/bold green] JSON output saved to {json_path}")
+                console.print(f"[bold green]✓[/bold green] Markdown output saved to {markdown_path}")
+            elif format == "markdown" and include_chunks:
                 console.print(f"\n[bold green]✓[/bold green] Markdown output saved to {output}")
             else:
-                # Use standard export method
-                exporter.export(document, output_format, output)
-
-                if format == "both":
-                    base_name = Path(output).stem
-                    console.print(f"\n[bold green]✓[/bold green] JSON output saved to {base_name}.json")
-                    console.print(f"[bold green]✓[/bold green] Markdown output saved to {base_name}.md")
-                else:
-                    console.print(f"\n[bold green]✓[/bold green] Output saved to {output}")
+                console.print(f"\n[bold green]✓[/bold green] Output saved to {output}")
         else:
             # Display preview
             _display_preview(document, console)
