@@ -434,7 +434,7 @@ def _chunk_one_file(settings: Settings, console: Console, output_dir: Path, job:
         console.print(f"[bold red]Error:[/bold red] {failure_reason(exc)}")
         sys.exit(1)
 
-    console.print(f"[bold green]Wrote {chunk_set['total_chunks']} chunks:[/bold green] {target}")
+    console.print(f"[bold green]Wrote {chunk_set['total_chunks']} chunks:[/bold green] {escape(str(target))}")
 
 
 def _chunk_from_llc_manager(

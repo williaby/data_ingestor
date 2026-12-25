@@ -1083,3 +1083,5 @@ def test_cli_chunk_shows_a_directory_name_that_looks_like_markup(
     assert result.exit_code == 1
     assert isinstance(result.exception, SystemExit), repr(result.exception)
     assert "another chunk run" in result.output
+    written = CliRunner().invoke(cli, _chunk_args(_source(tmp_path), "--output-dir", str(out)))
+    assert written.exit_code == 0, repr(written.exception)
