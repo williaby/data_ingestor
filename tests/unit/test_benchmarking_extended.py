@@ -879,6 +879,7 @@ class TestBenchmarkPagesWithNothingExtracted:
 
         assert [r.success for r in results] == [True, False]
         assert results[1].get_metric("layout_f1").value == 0.0
+        assert results[1].evaluation_time > 0
         assert evaluator.aggregate_results(results).mean_metrics["layout_f1"] == 0.5
 
     def test_a_parser_without_boxes_is_given_no_layout_score_for_it(self, tmp_path: Path) -> None:

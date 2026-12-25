@@ -655,31 +655,36 @@ def benchmark(
             console.print(f"[cyan]Per-document errors saved to:[/cyan] {saved_path}")
             sys.exit(1)
 
-        # Display summary
-        console.print("\n[bold green]✓ Benchmark Complete[/bold green]\n")
-
-        console.print(f"[cyan]Total Documents:[/cyan] {overall.get('total_documents', 0)}")
-        console.print(f"[cyan]Success Rate:[/cyan] {overall.get('success_rate', 0):.1%}")
-        throughput = overall.get("throughput_docs_per_hour", 0)
-        console.print(f"[cyan]Run throughput (parse + scoring):[/cyan] {throughput:.1f} docs/hr")
-        console.print(f"[cyan]Total Time:[/cyan] {overall.get('total_time', 0) / 60:.1f} minutes")
-        console.print(f"\n[cyan]Results saved to:[/cyan] {saved_path}")
-
-        for dataset_name, parser_name, parser in _parser_runs(results):
-            if not parser.get("aggregated", {}).get("mean_metrics"):
-                console.print(
-                    f"[yellow]No accuracy metric for {escape(parser_name)} on {escape(dataset_name)}: "
-                    "only its parse time and success rate were measured.[/yellow]",
-                )
-
-        console.print("\n[dim]Generate reports with:[/dim]")
-        console.print(f"[dim]  data-ingestor benchmark-report {saved_path}[/dim]")
+        _print_benchmark_summary(console, results, saved_path)
 
     except Exception as e:
         console.print(f"\n[bold red]Error:[/bold red] {escape(str(e))}")
         if ctx.obj["debug"]:
             console.print_exception()
         sys.exit(1)
+
+
+def _print_benchmark_summary(console: Console, results: dict[str, Any], saved_path: Path) -> None:
+    """Print what a benchmark run that succeeded measured and where it saved it."""
+    overall = results.get("overall", {})
+    console.print("\n[bold green]✓ Benchmark Complete[/bold green]\n")
+
+    console.print(f"[cyan]Total Documents:[/cyan] {overall.get('total_documents', 0)}")
+    console.print(f"[cyan]Success Rate:[/cyan] {overall.get('success_rate', 0):.1%}")
+    throughput = overall.get("throughput_docs_per_hour", 0)
+    console.print(f"[cyan]Run throughput (parse + scoring):[/cyan] {throughput:.1f} docs/hr")
+    console.print(f"[cyan]Total Time:[/cyan] {overall.get('total_time', 0) / 60:.1f} minutes")
+    console.print(f"\n[cyan]Results saved to:[/cyan] {saved_path}")
+
+    for dataset_name, parser_name, parser in _parser_runs(results):
+        if not parser.get("aggregated", {}).get("mean_metrics"):
+            console.print(
+                f"[yellow]No accuracy metric for {escape(parser_name)} on {escape(dataset_name)}: "
+                "only its parse time and success rate were measured.[/yellow]",
+            )
+
+    console.print("\n[dim]Generate reports with:[/dim]")
+    console.print(f"[dim]  data-ingestor benchmark-report {saved_path}[/dim]")
 
 
 def _parser_runs(results: dict[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
