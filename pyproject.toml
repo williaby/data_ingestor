@@ -39,12 +39,6 @@ dependencies = [
     "pymupdf4llm>=0.0.25,<0.0.26",
     # Note: Advanced PDF processing with marker-pdf available via optional extra
     # Install with: uv sync --extra advanced-pdf
-    # Image processing for PDF resolution enhancement
-    "opencv-python-headless>=4.10.0,<5.0.0",
-    # Locked at 10.4.0 for now: every release has GHSA-rr9w-vmjp-9cg9 (moderate, no fix yet), and the
-    # dependency review gate rejects any change to a package with an open advisory. The range already
-    # allows 13.0.0, which fixes all the others.
-    "pillow>=10.4.0,<14.0.0",
     # Language detection
     # Pinned below 2.2: 2.2.0 dropped Python 3.11 support
     "lingua-language-detector>=2.1.1,<2.2.0",
@@ -56,12 +50,14 @@ dependencies = [
     "tqdm>=4.66.1,<5.0.0",
     # Note: the full docling package is not a dependency. Conversion goes through a docling-serve
     # service (see conversion/); docling-core below supplies the document model and chunker.
-    # Structure-aware chunking (HybridChunker). Releases before 2.99.0 mishandle headings longer than
-    # the token budget; 2.104.0 is the first that accepts pillow 13, which fixes most of its advisories.
-    # 2.104.0 cannot read the document schema (1.13.0) that docling-serve 1.43.0 emits; 2.110.0, the
-    # tested version, can.
+    # Structure-aware chunking (HybridChunker). The floor is 2.110.0: earlier releases mishandle headings
+    # longer than the token budget, cannot read the document schema (1.13.0) that docling-serve 1.43.0
+    # emits, or lack the table header handling the hybrid chunker is written against.
     # Its [chunking] extra supplies transformers (AutoTokenizer in chunking/hybrid_chunker.py).
     # transformers is deliberately not declared here; uv.lock sets the resolved version.
+    # pillow arrives through this and is not declared either. uv.lock holds it at 10.4.0 for now: every
+    # release has GHSA-rr9w-vmjp-9cg9 (moderate, no fix yet), and the dependency review gate rejects any
+    # change to a package with an open advisory.
     "docling-core[chunking]>=2.110.0,<3",
 ]
 
@@ -383,9 +379,6 @@ module = [
     "data_ingestor.evaluation.doclaynet_evaluator",
     "data_ingestor.evaluation.metrics.layout_metrics",
     "data_ingestor.evaluation.models",
-    "data_ingestor.pipeline.pdf_analyzer",
-    "data_ingestor.utils.pdf_resolution",
-    "data_ingestor.utils.pdf_upscaler",
 ]
 ignore_errors = true
 

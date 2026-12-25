@@ -1,8 +1,10 @@
 """Comprehensive tests for CLI module."""
 
+import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import fitz  # PyMuPDF  # type: ignore[import-untyped]
 import pytest
 from click.testing import CliRunner
 
@@ -563,3 +565,88 @@ class TestDisplayPreview:
 
         _display_preview(mock_document, console)
         # Should display chunk preview
+
+
+class TestProcessReportsExtraction:
+    """The process command tells the user what was not extracted."""
+
+    def test_textless_pdf_exits_nonzero_and_asks_for_ocr(
+        self,
+        runner: CliRunner,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A blank PDF must not print a success tick or write an output file."""
+        monkeypatch.setenv("SKIP_MARKER_PARSER", "1")
+        pdf_path = tmp_path / "blank.pdf"
+        with fitz.open() as pdf:
+            pdf.new_page()
+            pdf.save(pdf_path)
+        output = tmp_path / "out.json"
+
+        cmd_result = runner.invoke(cli, ["process", str(pdf_path), "--output", str(output)])
+
+        assert cmd_result.exit_code == 1
+        assert "needs OCR" in " ".join(cmd_result.output.split())
+        assert "✓" not in cmd_result.output
+        assert not output.exists()
+
+    @patch("data_ingestor.cli.main.DocumentRouter")
+    def test_parser_warnings_are_printed(self, mock_router, runner: CliRunner, temp_test_file: Path) -> None:
+        """Page warnings reach the terminal, with any square brackets shown literally."""
+        elements = [DocumentElement(element_type=ElementType.PARAGRAPH, content="Made-up words")]
+        document = Document(source_path=str(temp_test_file), format=DocumentFormat.PDF, elements=elements)
+        result = ParserResult(
+            success=True,
+            elements=elements,
+            parser_name="TestParser",
+            processing_time=1.0,
+            warnings=["Page 2 gave no text [check it]"],
+        )
+        mock_router.return_value.process_document.return_value = (document, result)
+
+        cmd_result = runner.invoke(cli, ["process", str(temp_test_file)])
+
+        assert cmd_result.exit_code == 0
+        assert "Warning: Page 2 gave no text [check it]" in cmd_result.output
+
+    def test_page_without_text_is_not_reported_as_complete(
+        self,
+        runner: CliRunner,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The terminal and the output file both say the document needs review."""
+        monkeypatch.setenv("SKIP_MARKER_PARSER", "1")
+        pdf_path = tmp_path / "gap.pdf"
+        with fitz.open() as pdf:
+            pdf.new_page().insert_text((72, 100), "Made-up words")
+            pdf.new_page()
+            pdf.save(pdf_path)
+        output = tmp_path / "out.json"
+
+        cmd_result = runner.invoke(cli, ["process", str(pdf_path), "--output", str(output)])
+
+        text = " ".join(cmd_result.output.split())
+        assert cmd_result.exit_code == 0
+        assert "needs review" in text
+        assert "✓ Parsed with" not in text
+        assert "page(s) 2" in text
+        assert json.loads(output.read_text(encoding="utf-8"))["status"] == "requires_review"
+
+    def test_oversized_file_says_so(
+        self,
+        runner: CliRunner,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The user learns that the size limit, not the file's content, stopped it."""
+        monkeypatch.setenv("SKIP_MARKER_PARSER", "1")
+        monkeypatch.setenv("DATA_INGESTOR_MAX_FILE_SIZE_MB", "1")
+        pdf_path = tmp_path / "big.pdf"
+        pdf_path.write_bytes(b"%PDF-1.4\n" + bytes(2 * 1024 * 1024))
+
+        cmd_result = runner.invoke(cli, ["process", str(pdf_path)])
+
+        assert cmd_result.exit_code == 1
+        assert "the file is 2.0 MB, over the 1 MB limit" in " ".join(cmd_result.output.split())

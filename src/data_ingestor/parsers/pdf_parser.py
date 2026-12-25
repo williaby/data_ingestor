@@ -1,8 +1,13 @@
 """PDF parser implementations."""
 
 import logging
+import re
 import time
+import unicodedata
+from collections import Counter
+from contextlib import closing
 from functools import lru_cache
+from itertools import chain, pairwise
 from pathlib import Path
 from typing import Any, cast
 
@@ -21,6 +26,256 @@ from data_ingestor.core.models import (
 from data_ingestor.utils.llm_endpoint import require_local_llm_endpoint
 
 logger = logging.getLogger(__name__)
+
+# Marker's paginate_output writes "{N}" and a row of dashes before each page, N counting from 0
+_PAGE_MARKER = re.compile(r"^\{(\d+)\}-{10,}$")
+_RULE = re.compile(r"^-{10,}$")
+_HEADING = re.compile(r"^(#{1,6})\s+(\S.*)$")
+_TABLE_SEPARATOR = re.compile(r"^\|?(\s*:?-+:?\s*\|)+(\s*:?-+:?\s*)?$")
+# A picture with no description: a link to an image file, with no words in it
+_IMAGES_ONLY = re.compile(r"^(!\[\]\([^)]*\)\s*)+$")
+# Markdown markup with letters of its own that are not text of the page: cell line breaks and link targets
+_MARKDOWN_ONLY = re.compile(r"<br>|\]\([A-Za-z][A-Za-z0-9+.-]*:(?:[^()\n]|\([^()\n]*\))*\)")
+
+
+# MuPDF messages that mean part of a page was not read: it goes on without raising or counting a repair
+_UNREADABLE = ("zlib error", "read error", "syntax error", "premature end of data", "invalid character in hex")
+
+
+def _open_pdf(path: str) -> fitz.Document:
+    """Open a PDF with MuPDF's message buffer emptied, so that _report_gaps reads only this file's."""
+    fitz.TOOLS.reset_mupdf_warnings()
+    return fitz.open(path)
+
+
+def _is_table_row(line: str) -> bool:
+    return len(line) > 1 and line.startswith("|") and line.endswith("|")
+
+
+def _report_gaps(
+    pdf_doc: fitz.Document,
+    elements: list[DocumentElement],
+    metadata: dict[str, Any],
+    warnings: list[str],
+) -> None:
+    """Record what a parse of this open PDF may have lost, for the router to flag for review.
+
+    # #CRITICAL: Data Integrity: MuPDF repairs a truncated file and skips unreadable content without
+    # raising, and a page that gives nothing leaves no trace in the elements
+    # #VERIFY: tests/test_router.py::TestIncompleteParseNeedsReview
+
+    Args:
+        pdf_doc: The PDF that was parsed, still open, as _open_pdf gave it
+        elements: Elements the parser extracted, with page numbers
+        metadata: Result metadata; gets page_count, pages_without_text, pdf_repaired and pdf_read_errors
+        warnings: Result warnings; gets a line for each problem
+    """
+    # The larger count wins: the parser's own figure can stop at its last page with text, and
+    # Marker reads the file with another library, which may find more pages in a damaged one
+    page_count = max(len(pdf_doc), metadata.get("page_count") or 0)
+    metadata["page_count"] = page_count
+    found = {element.page_number for element in elements}
+    empty = [number for number in range(1, page_count + 1) if number not in found]
+    if empty:
+        metadata["pages_without_text"] = empty
+        pages = ", ".join(map(str, empty))
+        warnings.append(f"No text was extracted from page(s) {pages}: they may be blank or need OCR")
+    if pdf_doc.is_repaired:
+        metadata["pdf_repaired"] = True
+        warnings.append("The PDF is damaged and was repaired to open it: text or whole pages may be missing")
+    messages = fitz.TOOLS.mupdf_warnings()
+    if any(sign in messages for sign in _UNREADABLE):
+        metadata["pdf_read_errors"] = True
+        warnings.append("MuPDF could not read part of the PDF: text may be missing")
+
+
+def _letters(text: str) -> str:
+    """The letters and digits of a text, which markdown markup, spacing and ligatures do not change."""
+    plain = unicodedata.normalize("NFKC", _MARKDOWN_ONLY.sub(" ", text)).casefold()
+    return "".join(filter(str.isalnum, plain))
+
+
+def _text_layer_lines(page: fitz.Page) -> list[list[str]]:
+    """The lines with letters or digits of each text block of a page.
+
+    A line drawn again on top of itself (a fake bold or a shadow) is counted once.
+    """
+    blocks: list[list[str]] = []
+    drawn: set[tuple[str, int, int]] = set()
+    near = range(-3, 4)  # points: less than any line is high, more than a bold or shadow is shifted
+    # Ligatures are spelled out, so that "office" can be found by searching for it
+    for block in page.get_text("dict", flags=fitz.TEXTFLAGS_TEXT & ~fitz.TEXT_PRESERVE_LIGATURES)["blocks"]:
+        lines: list[str] = []
+        for line in block["lines"]:
+            text = "".join(span["text"] for span in line["spans"]).strip()
+            x, y = round(line["bbox"][0]), round(line["bbox"][1])
+            if _letters(text) and not any((text, x + dx, y + dy) in drawn for dx in near for dy in near):
+                lines.append(text)
+                drawn.add((text, x, y))
+        blocks.append(lines)
+    return blocks
+
+
+def _unmatched_lines(blocks: list[list[str]], kept: str) -> list[list[str]]:
+    """The lines of each block that the kept letters do not hold, using each part of them only once.
+
+    A short line also occurs inside longer ones, so the longest are matched first and what they
+    matched cannot be matched again.
+    """
+    lines = [(b, n, _letters(line)) for b, block in enumerate(blocks) for n, line in enumerate(block)]
+    matched: set[tuple[int, int]] = set()
+    for b, n, letters in sorted(lines, key=lambda entry: len(entry[2]), reverse=True):
+        at = kept.find(letters)
+        if at >= 0:
+            matched.add((b, n))
+            kept = f"{kept[:at]} {kept[at + len(letters) :]}"  # no letters hold a space: parts cannot join
+    return [[line for n, line in enumerate(block) if (b, n) not in matched] for b, block in enumerate(blocks)]
+
+
+def _merged_cell_copies(page: fitz.Page) -> Counter[str]:
+    """The letters that a page's table markdown holds but the page does not.
+
+    pymupdf4llm prints a page's tables with PyMuPDF, which fills a cell covered by a merged one with
+    the text left of it or above it, and names a column without a heading "Col" and its number. These
+    would stand in for lost text.
+    """
+    letters: Counter[str] = Counter()
+    # The tables pymupdf4llm prints: found the same way, and none with a single row or column
+    for table in page.find_tables(strategy="lines_strict").tables:
+        if table.row_count < 2 or table.col_count < 2:
+            continue
+        rows = table.extract()
+        covered = [(j, i) for j, row in enumerate(rows) for i, text in enumerate(row) if text is None]
+        # Filled as PyMuPDF does it: along each row, then down each column
+        for row in rows:
+            for i in range(1, len(row)):
+                if row[i] is None:
+                    row[i] = row[i - 1]
+        for upper, lower in pairwise(rows):
+            for i, text in enumerate(lower):
+                if text is None:
+                    lower[i] = upper[i]
+        first = 0 if table.header.external else 1  # otherwise the first row is printed from the headings
+        letters.update(_letters(rows[j][i] or "") for j, i in covered if j >= first)
+        letters.update(f"col{i + 1}" for i, name in enumerate(table.header.names) if not name)
+    return letters
+
+
+def _kept_letters(page: fitz.Page, found: list[DocumentElement]) -> str:
+    """The letters of a page's elements, without what its tables print that is not on the page."""
+    cells = Counter(
+        _letters(cell)
+        for element in found
+        if element.element_type == ElementType.TABLE
+        for cell in element.content.split("|")
+    )
+    # A copy is a second cell with the same text, so the tables are searched only if there is one
+    doubled = any(letters and (count > 1 or letters.startswith("col")) for letters, count in cells.items())
+    wanted = cells - _merged_cell_copies(page) if doubled else cells
+    parts: list[str] = []
+    for element in found:
+        if element.element_type != ElementType.TABLE:
+            parts.append(_letters(element.content))
+            continue
+        for letters in map(_letters, element.content.split("|")):
+            if wanted[letters] > 0:  # the first ones stay, which is where the text was read
+                wanted[letters] -= 1
+                parts.append(letters)
+    return "".join(parts)
+
+
+def _left_out_elements(page: fitz.Page, page_number: int, found: list[DocumentElement]) -> list[DocumentElement]:
+    """Paragraphs for the text of a page that its markdown left out, one for each text block.
+
+    # #CRITICAL: Data Integrity: pymupdf4llm drops text lying over a picture or shading, sideways text
+    # and hidden text, sometimes a few lines of a page and sometimes all of it
+    # #VERIFY: tests/test_pdf_parsers.py::TestPyMuPDF4LLMKeepsTextLayer
+
+    Args:
+        page: The page, from the open PDF
+        page_number: Its number, from 1
+        found: The elements made from the page's markdown
+
+    Returns:
+        Elements to add to the page; empty if the markdown holds the letters and words of the text layer
+    """
+    blocks = _text_layer_lines(page)
+    layer = Counter(_letters("".join(chain.from_iterable(blocks))))
+    kept = _kept_letters(page, found)
+    missing = _unmatched_lines(blocks, kept)
+    # A line that only moved, as between table cells, is neither short of letters nor has an unknown word
+    unknown = any(_letters(word) not in kept for line in chain.from_iterable(missing) for word in line.split())
+    if not (unknown or layer - Counter(kept)):
+        return []
+    return [
+        DocumentElement(
+            element_type=ElementType.PARAGRAPH,
+            content="\n".join(lines),
+            metadata=ElementMetadata(page_number=page_number, extra={"from_text_layer": True}),
+        )
+        for lines in missing
+        if lines
+    ]
+
+
+def markdown_to_elements(
+    markdown: str,
+    page_number: int | None = None,
+    *,
+    page_markers: bool = False,
+) -> list[DocumentElement]:
+    """Convert the markdown of PyMuPDF4LLM or Marker to document elements.
+
+    # #ASSUME: Markdown Format: headings, tables, lists and formulas start on their own lines
+    # #VERIFY: tests/test_pdf_parsers.py::TestMarkdownToElements
+
+    Args:
+        markdown: Markdown text
+        page_number: Page the text starts on
+        page_markers: Whether the text holds Marker's page separators, which move to another page
+
+    Returns:
+        List of document elements
+    """
+    elements: list[DocumentElement] = []
+    lines = [line.strip() for line in markdown.split("\n")]
+    index = 0
+
+    def add(element_type: ElementType, content: str, depth: int | None = None) -> None:
+        metadata = ElementMetadata(page_number=page_number, category_depth=depth)
+        elements.append(DocumentElement(element_type=element_type, content=content, metadata=metadata))
+
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+
+        if page_markers and (marker := _PAGE_MARKER.match(line)):
+            page_number = int(marker.group(1)) + 1
+            continue
+        if not line or _RULE.match(line) or _IMAGES_ONLY.match(line):
+            continue
+
+        # A table stays one element, so that no row is ever parted from its column names
+        outer_pipes = _is_table_row(line)
+        if outer_pipes or ("|" in line and index < len(lines) and _TABLE_SEPARATOR.match(lines[index])):
+            rows = [line]
+            while index < len(lines) and (_is_table_row(lines[index]) if outer_pipes else "|" in lines[index]):
+                rows.append(lines[index])
+                index += 1
+            add(ElementType.TABLE, "\n".join(rows))
+        elif line.startswith("$$") and line.endswith("$$"):
+            # Marker writes "$$$$" for an empty formula block
+            if formula := line[2:-2].strip():
+                add(ElementType.FORMULA, formula)
+        elif heading := _HEADING.match(line):
+            level = len(heading.group(1))
+            add(ElementType.TITLE if level == 1 else ElementType.HEADING, heading.group(2).strip(), level)
+        elif line.startswith(("- ", "* ")):
+            add(ElementType.LIST, line)
+        else:
+            add(ElementType.PARAGRAPH, line)
+
+    return elements
 
 
 @lru_cache(maxsize=1)
@@ -95,52 +350,51 @@ class PyMuPDFParser(BaseParser):
             # Open PDF document
             # #CRITICAL: External Resources: File may be corrupted or password-protected
             # #VERIFY: Handle encryption and corruption gracefully
-            pdf_doc = fitz.open(document.source_path)
+            with closing(_open_pdf(document.source_path)) as pdf_doc:
+                # Extract metadata
+                metadata = self._extract_metadata(pdf_doc)
 
-            # Extract metadata
-            metadata = self._extract_metadata(pdf_doc)
+                # Process each page
+                for page_num in range(len(pdf_doc)):
+                    page = pdf_doc[page_num]
 
-            # Process each page
-            for page_num in range(len(pdf_doc)):
-                page = pdf_doc[page_num]
+                    # Extract text blocks with position information
+                    blocks = page.get_text("dict")["blocks"]
 
-                # Extract text blocks with position information
-                blocks = page.get_text("dict")["blocks"]
+                    for block in blocks:
+                        if block["type"] == 0:  # Text block
+                            for line in block.get("lines", []):
+                                text_content = ""
+                                for span in line.get("spans", []):
+                                    text_content += span.get("text", "")
 
-                for block in blocks:
-                    if block["type"] == 0:  # Text block
-                        for line in block.get("lines", []):
-                            text_content = ""
-                            for span in line.get("spans", []):
-                                text_content += span.get("text", "")
+                                if text_content.strip():
+                                    # Determine element type based on font size
+                                    # #ASSUME: Format Detection: Font size heuristic may misclassify headers
+                                    # #VERIFY: Should use more sophisticated layout analysis
+                                    font_size = span.get("size", 12) if line.get("spans") else 12
+                                    element_type = self._classify_text_block(text_content, font_size)
 
-                            if text_content.strip():
-                                # Determine element type based on font size
-                                # #ASSUME: Format Detection: Font size heuristic may misclassify headers
-                                # #VERIFY: Should use more sophisticated layout analysis
-                                font_size = span.get("size", 12) if line.get("spans") else 12
-                                element_type = self._classify_text_block(text_content, font_size)
+                                    element = DocumentElement(
+                                        element_type=element_type,
+                                        content=text_content.strip(),
+                                        page_number=page_num + 1,
+                                        bbox=(
+                                            block["bbox"][0],
+                                            block["bbox"][1],
+                                            block["bbox"][2],
+                                            block["bbox"][3],
+                                        ),
+                                        metadata=ElementMetadata(extra={"font_size": font_size}),
+                                    )
+                                    elements.append(element)
 
-                                element = DocumentElement(
-                                    element_type=element_type,
-                                    content=text_content.strip(),
-                                    page_number=page_num + 1,
-                                    bbox=(
-                                        block["bbox"][0],
-                                        block["bbox"][1],
-                                        block["bbox"][2],
-                                        block["bbox"][3],
-                                    ),
-                                    metadata=ElementMetadata(extra={"font_size": font_size}),
-                                )
-                                elements.append(element)
+                    # Extract images
+                    image_list = page.get_images()
+                    if image_list:
+                        warnings.append(f"Page {page_num + 1} contains {len(image_list)} images (not extracted)")
 
-                # Extract images
-                image_list = page.get_images()
-                if image_list:
-                    warnings.append(f"Page {page_num + 1} contains {len(image_list)} images (not extracted)")
-
-            pdf_doc.close()
+                _report_gaps(pdf_doc, elements, metadata, warnings)
 
             processing_time = time.time() - start_time
 
@@ -278,16 +532,43 @@ class PyMuPDF4LLMParser(BaseParser):
         try:
             import pymupdf4llm  # type: ignore[import-untyped]
 
-            # Extract markdown from PDF
-            md_text = pymupdf4llm.to_markdown(document.source_path)
+            # Extract markdown from PDF, one chunk per page so that every element can be cited
+            # #ASSUME: Library Contract: each chunk has its 1-based page in metadata["page"]
+            # #VERIFY: tests/test_pdf_parsers.py::TestPyMuPDF4LLMPagesAndTables
+            metadata: dict[str, Any] = {}
+            warnings: list[str] = []
+            # pymupdf4llm turns a MuPDF correction off when imported, which scrambles the commas and
+            # points of amounts in a table's first row
+            fitz.TOOLS.unset_quad_corrections(False)
+            with closing(_open_pdf(document.source_path)) as pdf_doc:
+                pages = pymupdf4llm.to_markdown(pdf_doc, page_chunks=True)
+                elements: list[DocumentElement] = []
+                page_texts: list[str] = []
+                text_layer_pages: list[int] = []
 
-            # Convert markdown to elements
-            # #ASSUME: Format Conversion: Markdown parsing accurately preserves structure
-            # #VERIFY: Validate structure preservation with test documents
-            elements = self._markdown_to_elements(md_text)
+                # Convert markdown to elements
+                # #ASSUME: Format Conversion: Markdown parsing accurately preserves structure
+                # #VERIFY: Validate structure preservation with test documents
+                for page in pages:
+                    number, text = page["metadata"]["page"], page["text"]
+                    found = self._markdown_to_elements(text, number)
+                    if left_out := _left_out_elements(pdf_doc[number - 1], number, found):
+                        found.extend(left_out)
+                        text += "".join(f"{element.content}\n\n" for element in left_out)
+                        text_layer_pages.append(number)
+                    elements.extend(found)
+                    page_texts.append(text)
+                md_text = "".join(page_texts)
 
-            # Extract basic metadata
-            metadata = {"page_count": None}  # pymupdf4llm doesn't provide page count easily
+                _report_gaps(pdf_doc, elements, metadata, warnings)
+                if text_layer_pages:
+                    metadata["pages_from_text_layer"] = text_layer_pages
+                    listed = ", ".join(map(str, text_layer_pages))
+                    warnings.append(
+                        f"Markdown extraction left out text of page(s) {listed}: "
+                        "it was added from the text layer at the end of the page, outside its section "
+                        "and without headings or tables",
+                    )
 
             processing_time = time.time() - start_time
 
@@ -298,6 +579,7 @@ class PyMuPDF4LLMParser(BaseParser):
                 metadata=metadata,
                 parser_name=self.name,
                 processing_time=processing_time,
+                warnings=warnings,
             )
 
         except ImportError:
@@ -323,38 +605,17 @@ class PyMuPDF4LLMParser(BaseParser):
                 error_message=error_msg,
             )
 
-    def _markdown_to_elements(self, markdown: str) -> list[DocumentElement]:
-        """Convert markdown text to document elements.
+    def _markdown_to_elements(self, markdown: str, page_number: int | None = None) -> list[DocumentElement]:
+        """Convert one page of markdown to document elements.
 
         Args:
             markdown: Markdown text
+            page_number: Page the text is on
 
         Returns:
             List of document elements
         """
-        elements: list[DocumentElement] = []
-        lines = markdown.split("\n")
-
-        for line in lines:
-            line = line.strip()
-            if not line:
-                continue
-
-            # Detect headings
-            if line.startswith("# "):
-                element_type = ElementType.TITLE
-                content = line[2:].strip()
-            elif line.startswith(("## ", "### ")):
-                element_type = ElementType.HEADING
-                content = line.lstrip("#").strip()
-            else:
-                element_type = ElementType.PARAGRAPH
-                content = line
-
-            element = DocumentElement(element_type=element_type, content=content)
-            elements.append(element)
-
-        return elements
+        return markdown_to_elements(markdown, page_number)
 
     def health_check(self) -> bool:
         """Check if PyMuPDF4LLM is available.
@@ -697,6 +958,9 @@ class MarkerParser(BaseParser):
                 "llm_model": llm_model_used,
                 "llm_fallback_used": llm_model_used == self.llm_model_fallback if llm_model_used else False,
             }
+            warnings: list[str] = []
+            with closing(_open_pdf(document.source_path)) as pdf_doc:
+                _report_gaps(pdf_doc, elements, enhanced_metadata, warnings)
 
             processing_time = time.time() - start_time
             logger.info(f"Marker processing completed in {processing_time:.2f}s")
@@ -708,6 +972,7 @@ class MarkerParser(BaseParser):
                 metadata=enhanced_metadata,
                 parser_name=self.name,
                 processing_time=processing_time,
+                warnings=warnings,
             )
 
         except ImportError as e:
@@ -859,10 +1124,7 @@ class MarkerParser(BaseParser):
         return converter(source_path)
 
     def _markdown_to_elements(self, markdown: str) -> list[DocumentElement]:
-        """Convert Marker's markdown output to document elements.
-
-        # #ASSUME: Markdown Format: Marker's markdown format is consistent
-        # #VERIFY: May need more sophisticated parsing for complex structures
+        """Convert Marker's paginated markdown output to document elements.
 
         Args:
             markdown: Markdown text from Marker
@@ -870,95 +1132,7 @@ class MarkerParser(BaseParser):
         Returns:
             List of document elements
         """
-        import re
-
-        from data_ingestor.core.models import ElementMetadata
-
-        elements: list[DocumentElement] = []
-        lines = markdown.split("\n")
-
-        in_table = False
-        table_lines: list[str] = []
-        current_page = 1  # Track current page number
-
-        for line in lines:
-            line_stripped = line.strip()
-
-            # Detect page markers (format: "{N}" where N is 0-indexed page number)
-            # #ASSUME: Page Markers: paginate_output uses {N} format (0-indexed)
-            # #VERIFY: Format confirmed from Marker 2.2.1 output
-            page_match = re.match(r"^\{(\d+)\}", line_stripped)
-            if page_match:
-                # Convert from 0-indexed to 1-indexed
-                current_page = int(page_match.group(1)) + 1
-                logger.debug(f"Detected page marker: page {current_page}")
-                continue
-
-            # Also skip separator lines (dashes following page markers)
-            if re.match(r"^-{10,}$", line_stripped):
-                continue
-
-            if not line_stripped:
-                # Flush table if we were in one
-                if in_table and table_lines:
-                    table_content = "\n".join(table_lines)
-                    metadata = ElementMetadata(page_number=current_page)
-                    element = DocumentElement(element_type=ElementType.TABLE, content=table_content, metadata=metadata)
-                    elements.append(element)
-                    table_lines = []
-                    in_table = False
-                continue
-
-            # Detect table (Markdown tables have | characters)
-            if "|" in line_stripped:
-                in_table = True
-                table_lines.append(line_stripped)
-                continue
-
-            # If we were in a table, flush it
-            if in_table and table_lines:
-                table_content = "\n".join(table_lines)
-                metadata = ElementMetadata(page_number=current_page)
-                element = DocumentElement(element_type=ElementType.TABLE, content=table_content, metadata=metadata)
-                elements.append(element)
-                table_lines = []
-                in_table = False
-
-            # Detect formulas (LaTeX in $$...$$)
-            if line_stripped.startswith("$$") and line_stripped.endswith("$$"):
-                content = line_stripped[2:-2].strip()
-                metadata = ElementMetadata(page_number=current_page)
-                element = DocumentElement(element_type=ElementType.FORMULA, content=content, metadata=metadata)
-                elements.append(element)
-                continue
-
-            # Detect headings
-            if line_stripped.startswith("# "):
-                element_type = ElementType.TITLE
-                content = line_stripped[2:].strip()
-            elif line_stripped.startswith(("## ", "### ")):
-                element_type = ElementType.HEADING
-                content = line_stripped.lstrip("#").strip()
-            elif line_stripped.startswith(("- ", "* ")):
-                element_type = ElementType.LIST
-                content = line_stripped
-            else:
-                element_type = ElementType.PARAGRAPH
-                content = line_stripped
-
-            if content:
-                metadata = ElementMetadata(page_number=current_page)
-                element = DocumentElement(element_type=element_type, content=content, metadata=metadata)
-                elements.append(element)
-
-        # Flush any remaining table
-        if in_table and table_lines:
-            table_content = "\n".join(table_lines)
-            metadata = ElementMetadata(page_number=current_page)
-            element = DocumentElement(element_type=ElementType.TABLE, content=table_content, metadata=metadata)
-            elements.append(element)
-
-        return elements
+        return markdown_to_elements(markdown, 1, page_markers=True)
 
     def health_check(self) -> bool:
         """Check if Marker is available and operational.
@@ -1100,17 +1274,14 @@ class MarkerParser(BaseParser):
             element.metadata.detection_class_prob = confidence
 
             # Fix: Assign category_depth for headings/titles
-            if element.element_type == ElementType.TITLE:
-                element.metadata.category_depth = 1
-                heading_stack = [(1, element)]  # Reset stack with title
-            elif element.element_type == ElementType.HEADING:
-                # Simple heuristic: assume level 2 for all headings
-                # (can be refined with font size analysis)
-                element.metadata.category_depth = 2
-                # Pop headings of same or higher level
-                while heading_stack and heading_stack[-1][0] >= 2:
+            if element.element_type in (ElementType.TITLE, ElementType.HEADING):
+                # The markdown gives the level; without one a title is 1 and a heading 2
+                level = element.metadata.category_depth or (1 if element.element_type == ElementType.TITLE else 2)
+                element.metadata.category_depth = level
+                # Pop headings of same or deeper level
+                while heading_stack and heading_stack[-1][0] >= level:
                     heading_stack.pop()
-                heading_stack.append((2, element))
+                heading_stack.append((level, element))
 
             # Fix: Assign parent_id based on heading hierarchy
             if element.element_type in (

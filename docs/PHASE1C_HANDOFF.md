@@ -1,5 +1,10 @@
 # Phase 1C Integration Handoff Document
 
+> **Removed.** This feature is no longer in the codebase and should not be copied. It was on by default and
+> replaced the text layer of a whole PDF with page images, and the PyMuPDF parsers do no OCR, so the text
+> was lost. It added no resolution either. Scanned documents are handled by the `chunk` command
+> (docling-serve). The rest of this document is kept as a record only.
+
 **To**: Other Project Team
 **From**: Data Ingestor Team
 **Date**: 2025-11-08

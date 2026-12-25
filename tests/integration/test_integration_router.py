@@ -106,6 +106,7 @@ class TestDocumentRouterIntegration:
     def test_duplicate_detection(self, test_data_dir: Path) -> None:
         """Test duplicate document detection."""
         router = DocumentRouter()
+        router.parser_registry.register(PyMuPDFParser(), [DocumentFormat.PDF])
         pdf_path = test_data_dir / "01_simple_text.pdf"
 
         doc1 = router.create_document(source_path=pdf_path)
@@ -113,8 +114,9 @@ class TestDocumentRouterIntegration:
 
         # First document should not be duplicate
         assert router.is_duplicate(doc1) is False
+        router.process_document(source_path=pdf_path)
 
-        # Second document should be detected as duplicate
+        # Once processed, the same bytes are detected as duplicate
         assert router.is_duplicate(doc2) is True
 
     def test_route_document_with_single_parser(
