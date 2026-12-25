@@ -102,11 +102,15 @@ this role and are not on the Chunk path. Whether they stay is not decided here.
 
 - Marker, the first-choice parser when installed, drops running headers and footers, and fails on a PDF that has a
   blank page.
-- Invisible text in a PDF text layer is output like any other text. Searchable scans need this. It also means
-  badly redacted text comes through.
+- Without Marker (the default install), `process` outputs invisible text in a PDF text layer. Searchable scans need
+  this. It also means text under a black box comes through, with no warning. Hidden lines that PyMuPDF4LLM leaves out
+  are added at the end of their page and mark the result as needing review. With Marker installed, hidden lines and
+  blacked-out text on made-up pages were dropped with no warning, while a searchable scan kept its text.
 - A scanned page that carries only a digital stamp counts as having text and is not flagged.
 - A result marked as needing review still exits 0.
 - A Marker LLM endpoint that is not on this machine drops Marker without any message.
+- A local LLM server that is down or rejects requests goes unnoticed: Marker finishes without it, the fallback model
+  is not tried, and the result still reports `llm_enhanced`.
 
 ### Benchmarks
 

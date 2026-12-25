@@ -70,7 +70,8 @@ With `--from-llc-manager`:
   only, so run every job on a directory as the same user.
 - A run that reads its listings ends with `Next --updated-since: <value>`, also after failed documents. Pass that
   value next time. It is 5 minutes before the newest `updated_at` listed, or before the oldest failed document's if
-  that is earlier, because the store can commit a row after a later one was listed.
+  that is earlier, because the store can commit a row after a later one was listed. When nothing was listed, or a
+  failed document's time is unknown, it is no later than the value you passed, or `none` if you passed none.
 
 ## Settings
 

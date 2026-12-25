@@ -48,7 +48,7 @@ The set also has the eight document fields in section 4.
 | `trace_id` | UUID string | Same as on the set |
 | `text` | string | Chunk text, starting with its headings unless they are too long for the token cap |
 | `page_range` | `[start, end]` | Pages, counted from 1. A part of a split item carries the whole item's pages |
-| `section_hierarchy` | array of strings | Heading path, outermost first. Empty when there is none |
+| `section_hierarchy` | array of strings | Heading path, outermost first. Empty if none, or too long for the cap |
 | `trust_score` | number or null | Always null: not scored |
 | `ocr_engine_provenance` | string or null | Always null: not scored |
 | `hallucination_risk` | number or null | Always null: not scored |
@@ -74,7 +74,7 @@ The contract does not name these. They are on the set and on every chunk.
 | `consent_on_file` | boolean | True only when the store record says exactly `true`. Always false for single files |
 | `title` | string or null | Document title |
 | `document_date` | `YYYY-MM-DD` or null | Document date |
-| `sha256` | string | SHA-256 of the file that was converted |
+| `sha256` | string | SHA-256 of the converted file (see section 5 for sets with no chunks) |
 
 `document_type`, `category`, `title` and `document_date` can be null when the single-file command is run without
 the matching option. `document_date` is also null when the store record has none. In a set with no chunks,
@@ -94,14 +94,16 @@ conversion never produces one: a conversion that yields no chunks is refused and
 | --- | --- | --- |
 | Consent was withdrawn for a tax return | false | From the current record |
 | A tax return was deleted from the store | false | From the old file |
-| The document can no longer be chunked, and the old text is out of date | As in the record | From the current record |
+| The old text is out of date (see below) | As in the record | From the current record |
 
 A deleted document whose old file is not valid JSON is handled as a deleted tax return, because nothing says it was
 not one. The new set then has null document fields and `is_confidential` true.
 
-The third case covers a document that now has no page numbers (for example a PDF replaced by a Word file) when its
-file, entity or confidentiality flag has changed, when a tax return has lost consent, or when the old file is not
-valid JSON.
+The third case is when the file, entity or confidentiality flag has changed, or the old file is not valid JSON,
+whether or not the document can be chunked again. In such a set `sha256` can be of a file that was never converted.
+The empty set is written as soon as a run sees this, before the new text is converted, so a reader can see it for a
+document that is chunked again later in the same run. It stays if the conversion fails, or if the document can no
+longer be chunked because it has no page numbers (for example a PDF replaced by a Word file).
 
 **A reader must** remove everything it has indexed or cached for that `document_id`: text, vectors and metadata.
 Decide this from the empty chunk list, not from `consent_on_file`. It can be true on an empty set, and it is false
@@ -120,9 +122,15 @@ on many sets that have chunks.
 
 - A document that is not a tax return and is deleted from the store keeps its chunk set, unchanged, with its text.
 - A run that fails for a document can leave its older text in place, with `sha256` showing which version of the
-  file it came from. Text is not left behind under labels that no longer apply: before any conversion, a run removes
-  the text if `entity_id`, `is_confidential` or the file's hash changed, and applies the other current labels.
-  Withdrawn consent is applied the same way. A record that changes while its file converts is applied by the next run.
+  file it came from.
+- A run that can read its listings leaves no text under labels that no longer apply: before any conversion, it
+  removes the text if `entity_id`, `is_confidential` or the file's hash changed, and applies the other current
+  labels. Withdrawn consent is applied the same way. If the store record has no `sha256`, a replaced file is noticed
+  only when that document is downloaded, just before its own conversion.
+- A run that cannot read a listing leaves documents that are not tax returns as they were, under their old labels.
+  One invalid record is enough, on every run until it is fixed. Stored tax returns are still checked one by one then.
+- A record that changes while its file converts is applied to the stored file by the same run, and the text just
+  converted is not written. The run reports the document as failed, and the next run converts it again.
 - Consent withdrawal and tax return deletion reach the directory only when `chunk --from-llc-manager` next runs.
 
 ## 8. Checking a file

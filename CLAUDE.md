@@ -147,7 +147,7 @@ uv run data-ingestor benchmark
 # Specific dataset/parser combination
 uv run data-ingestor benchmark -d doclaynet -p pymupdf
 
-# Custom dataset config (see data/benchmarks/config.example.yaml); -o names a file under --output-dir
+# Custom dataset config (see data/benchmarks/config.example.yaml); -o takes a bare name (under --output-dir) or a path
 uv run data-ingestor benchmark -d doclaynet -p pymupdf --config my-config.yaml -o baseline.json
 
 # Generate reports
@@ -176,9 +176,9 @@ make test-performance
 make test-smoke
 
 # Alternative: nox sessions (cross-version testing)
-nox -s tests              # Full suite on Python 3.11, 3.12
-nox -s unit               # All tests except those marked slow, integration or another layer
-nox -s integration -- --cov-fail-under=0  # Integration tests (alone they are below the 70% coverage floor)
+uv run nox -s tests       # Full suite on Python 3.11, 3.12
+uv run nox -s unit        # All tests except those marked slow, integration or another layer
+uv run nox -s integration -- --cov-fail-under=0  # Integration tests (alone they are below the 70% coverage floor)
 ```
 
 ### Running Single Tests
@@ -332,7 +332,8 @@ Benchmarking (benchmarking/)
   `DATA_INGESTOR_LLC_MANAGER_API_KEY` or `_API_KEY_FILE`), downloads each file to a private temp
   directory, and chunks it. `--updated-since` limits the document listing only (and the service stamps
   `updated_at` when a transaction starts, so the next mark must overlap: the run prints "Next
-  --updated-since", 5 minutes before the newest `updated_at` listed or the oldest failed one): every run also lists
+  --updated-since", 5 minutes before the newest `updated_at` listed or the oldest failed one, and no later than the
+  caller's own value, or `none`, when nothing was listed or a failed document's time is unknown): every run also lists
   the whole Tax Returns category and reconciles consent for each, and consent is re-read from the
   current record before conversion and again before the write. It exits 1 if any document failed (one
   that can never be chunked is reported as unsupported instead, and its stored set keeps its text only
@@ -491,7 +492,8 @@ uv run pytest tests/unit/ -n auto -v
 1. **Font Size Heuristics**: May misclassify headers based on font size
    (`PyMuPDFParser._classify_text_block`)
 2. **Hash Deduplication**: SHA-256 hash sufficient for most use cases
-3. **Sentence Splitting**: Simple period split adequate (should use proper tokenizer)
+3. **Sentence Splitting**: The token and by-title chunkers split oversized text with a regular expression
+   (`chunking/packing.py`), not a sentence tokenizer
 
 **Edge Cases** (optional improvements):
 1. **Password-Protected PDFs**: Require special handling

@@ -4,7 +4,8 @@ Updated 2026-12-25. This describes what runs today. Only the DocLayNet benchmark
 PDF parsers used by `process`, not the `chunk` command.
 
 An earlier version of this guide also planned ReadOC and PubTables benchmarks, parallel workers, more metrics, CI
-regression gates and helper scripts. None of that was built. The text is in the git history.
+regression gates and helper scripts. No benchmark or gate for these was built; only the CER and section F1
+functions exist, and no benchmark calls them. The text is in the git history.
 
 ## Set up the data
 
@@ -39,7 +40,7 @@ uv run data-ingestor benchmark-report results/baseline.json --format all
 | --- | --- | --- |
 | `-d`, `--datasets` | Dataset to run; only `doclaynet` | Every dataset in the config |
 | `-p`, `--parsers` | `pymupdf`, `pymupdf4llm` or `marker`; repeatable | `pymupdf` and `pymupdf4llm` |
-| `-o`, `--output` | Results file: a path (`./name.json` too), or a name inside the output directory | `benchmark_{timestamp}.json` |
+| `-o`, `--output` | A path (`./name.json` too), or a name inside the output directory | `benchmark_{timestamp}.json` |
 | `--output-dir` | Output directory | `results` |
 | `--config` | Dataset config file | `data/benchmarks/config.yaml` |
 
