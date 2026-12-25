@@ -1,19 +1,24 @@
 """Tests for the docling-serve client and the Docling JSON mapper."""
 
 import logging
+import traceback
 from pathlib import Path
-from typing import Any
 
 import httpx
 import pytest
 from pydantic import SecretStr
 
-from data_ingestor.conversion import DOCLING_JSON_KEY, DoclingServeClient, docling_json_to_document
+from data_ingestor.conversion import DOCLING_JSON_KEY, DoclingServeClient, docling_client, docling_json_to_document
 from data_ingestor.core.config import Settings
 from data_ingestor.core.exceptions import ConversionError
 from data_ingestor.core.models import DocumentFormat, ElementType, ProcessingStatus
 from data_ingestor.export.exporter import DocumentExporter
-from tests.docling_fixtures import build_branch_docling_json, build_sample_docling_json
+from tests.docling_fixtures import (
+    BROKEN_REFS,
+    build_branch_docling_json,
+    build_broken_ref_docling_json,
+    build_sample_docling_json,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -31,34 +36,80 @@ def _client(handler: httpx.MockTransport, api_key: str | None = None) -> Docling
     return DoclingServeClient(base_url="http://docling.test", api_key=api_key, transport=handler)
 
 
+SUBMIT_PATH = "/v1/convert/file/async"
+POLL_PATH = "/v1/status/poll/task-1"
+RESULT_PATH = "/v1/result/task-1"
+
+
+def _served(
+    result: httpx.Response,
+    polls: tuple[str | httpx.Response | Exception, ...] = ("success",),
+    requests: list[httpx.Request] | None = None,
+) -> httpx.MockTransport:
+    """docling-serve's asynchronous API: take the upload, answer each poll in turn, then give the result."""
+    answers = iter(polls)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if requests is not None:
+            requests.append(request)
+        if request.url.path == SUBMIT_PATH:
+            return httpx.Response(200, json={"task_id": "task-1", "task_status": "pending"})
+        if request.url.path == RESULT_PATH:
+            return result
+        assert request.url.path == POLL_PATH
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        if isinstance(answer, str):
+            return httpx.Response(200, json={"task_id": "task-1", "task_status": answer})
+        return answer
+
+    return httpx.MockTransport(handler)
+
+
+def _document_response(status: str = "success") -> httpx.Response:
+    return httpx.Response(200, json={"status": status, "document": {"json_content": build_sample_docling_json()}})
+
+
 def _ok_transport(status: str = "success") -> httpx.MockTransport:
-    return httpx.MockTransport(
-        lambda _request: httpx.Response(
-            200,
-            json={"status": status, "document": {"json_content": build_sample_docling_json()}},
-        ),
-    )
+    return _served(_document_response(status), polls=(status,) * 4)
+
+
+class _Clock:
+    """Stands in for the time module: sleeping moves the clock and returns at once."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.slept: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    fake = _Clock()
+    monkeypatch.setattr(docling_client, "time", fake)
+    return fake
 
 
 def test_convert_posts_multipart_and_returns_json(pdf_file: Path) -> None:
-    seen: dict[str, Any] = {}
+    requests: list[httpx.Request] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen["path"] = request.url.path
-        seen["content_type"] = request.headers["content-type"]
-        seen["api_key"] = request.headers.get("x-api-key")
-        seen["body"] = request.read()
-        return httpx.Response(
-            200,
-            json={"status": "success", "document": {"json_content": build_sample_docling_json()}},
-        )
+    result = _client(_served(_document_response(), requests=requests), api_key="test-key").convert(pdf_file)
 
-    result = _client(httpx.MockTransport(handler), api_key="test-key").convert(pdf_file)
-
-    assert seen["path"] == "/v1/convert/file"
-    assert str(seen["content_type"]).startswith("multipart/form-data")
-    assert seen["api_key"] == "test-key"
-    body: bytes = seen["body"]
+    assert [(r.method, r.url.path) for r in requests] == [
+        ("POST", SUBMIT_PATH),
+        ("GET", POLL_PATH),
+        ("GET", RESULT_PATH),
+    ]
+    assert all(r.headers.get("x-api-key") == "test-key" for r in requests)
+    assert requests[0].headers["content-type"].startswith("multipart/form-data")
+    body = requests[0].content
     assert b'name="files"; filename="sample.pdf"' in body
     assert b"%PDF-1.4 synthetic" in body
     for field, value in (
@@ -71,6 +122,109 @@ def test_convert_posts_multipart_and_returns_json(pdf_file: Path) -> None:
     assert result.status == "success"
     assert result.filename == "sample.pdf"
     assert result.docling_json["name"] == "synthetic-sample"
+
+
+def test_slow_conversion_is_polled_at_a_pace_and_uploaded_once(pdf_file: Path, clock: _Clock) -> None:
+    requests: list[httpx.Request] = []
+    transport = _served(_document_response(), polls=("pending", "started", "success"), requests=requests)
+
+    assert _client(transport).convert(pdf_file).status == "success"
+
+    assert [r.url.path for r in requests] == [SUBMIT_PATH, POLL_PATH, POLL_PATH, POLL_PATH, RESULT_PATH]
+    assert float(requests[1].url.params["wait"]) > 0
+    assert clock.slept == [1.0, 1.0]  # this server ignores "wait", so the client must not spin
+
+
+@pytest.mark.parametrize("status", ["failure", "skipped", LEAK_MARKER, "x" * 500])
+def test_task_that_does_not_succeed_is_an_error(pdf_file: Path, status: str) -> None:
+    requests: list[httpx.Request] = []
+    client = _client(_served(_document_response(), polls=(status,), requests=requests))
+
+    with pytest.raises(ConversionError, match="did not produce a document") as excinfo:
+        client.convert(pdf_file)
+
+    assert LEAK_MARKER not in str(excinfo.value)
+    assert len(str(excinfo.value)) < 200
+    assert requests[-1].url.path == POLL_PATH  # no result is asked for
+
+
+def test_task_the_server_no_longer_knows_is_an_error(pdf_file: Path) -> None:
+    client = _client(_served(_document_response(), polls=(httpx.Response(404, json={"detail": LEAK_MARKER}),)))
+    with pytest.raises(ConversionError, match="HTTP 404"):
+        client.convert(pdf_file)
+
+
+def test_conversion_that_outlasts_the_timeout_is_an_error(pdf_file: Path, clock: _Clock) -> None:
+    requests: list[httpx.Request] = []
+    client = DoclingServeClient(
+        base_url="http://docling.test",
+        timeout=5.0,
+        transport=_served(_document_response(), polls=("started",) * 100, requests=requests),
+    )
+
+    with pytest.raises(ConversionError, match="did not finish converting sample.pdf within 5 seconds"):
+        client.convert(pdf_file)
+
+    assert clock.now == 5.0
+    assert [r.method for r in requests].count("POST") == 1
+    assert len(requests) == 6
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [httpx.ReadError("reset"), httpx.Response(502), httpx.Response(503), httpx.Response(504)],
+    ids=["reset", "502", "503", "504"],
+)
+def test_transient_poll_failures_do_not_lose_the_conversion(
+    pdf_file: Path,
+    clock: _Clock,
+    failure: httpx.Response | Exception,
+) -> None:
+    requests: list[httpx.Request] = []
+    transport = _served(_document_response(), polls=(failure, failure, "success"), requests=requests)
+
+    assert _client(transport).convert(pdf_file).status == "success"
+    assert [r.method for r in requests].count("POST") == 1
+
+
+@pytest.mark.parametrize(
+    ("failure", "match"),
+    [
+        (httpx.ReadError("reset"), "request failed"),
+        (httpx.DecodingError("bad gzip"), "request failed"),
+        (httpx.TooManyRedirects("loop"), "request failed"),
+        (httpx.Response(503), "HTTP 503"),
+    ],
+    ids=["reset", "undecodable", "redirects", "503"],
+)
+def test_persistent_poll_failures_are_an_error(
+    pdf_file: Path,
+    clock: _Clock,
+    failure: httpx.Response | Exception,
+    match: str,
+) -> None:
+    client = _client(_served(_document_response(), polls=(failure,) * 3))
+    with pytest.raises(ConversionError, match=match):
+        client.convert(pdf_file)
+
+
+@pytest.mark.parametrize("task_id", [None, 7, "", "../../version", "a" * 200, "task 1"])
+def test_unusable_task_id_is_an_error(pdf_file: Path, task_id: object) -> None:
+    client = _client(httpx.MockTransport(lambda _r: httpx.Response(200, json={"task_id": task_id})))
+    with pytest.raises(ConversionError, match="usable task ID"):
+        client.convert(pdf_file)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [httpx.Response(500, text=LEAK_MARKER), httpx.Response(200, text=LEAK_MARKER), httpx.Response(200, json=[1])],
+    ids=["http-error", "not-json", "not-an-object"],
+)
+def test_refused_upload_is_an_error_without_leaking_response(pdf_file: Path, response: httpx.Response) -> None:
+    client = _client(httpx.MockTransport(lambda _r: response))
+    with pytest.raises(ConversionError) as excinfo:
+        client.convert(pdf_file)
+    assert LEAK_MARKER not in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
@@ -90,7 +244,7 @@ def test_convert_posts_multipart_and_returns_json(pdf_file: Path) -> None:
     ],
 )
 def test_convert_raises_conversion_error_without_leaking_response(pdf_file: Path, response: httpx.Response) -> None:
-    client = _client(httpx.MockTransport(lambda _request: response))
+    client = _client(_served(response))
     with pytest.raises(ConversionError) as excinfo:
         client.convert(pdf_file)
     assert LEAK_MARKER not in str(excinfo.value)
@@ -99,7 +253,7 @@ def test_convert_raises_conversion_error_without_leaking_response(pdf_file: Path
 
 def test_convert_bounds_the_echoed_service_status(pdf_file: Path) -> None:
     long_status = "x" * 500 + "\nINJECTED"
-    client = _client(httpx.MockTransport(lambda _r: httpx.Response(200, json={"status": long_status})))
+    client = _client(_served(httpx.Response(200, json={"status": long_status})))
     with pytest.raises(ConversionError) as excinfo:
         client.convert(pdf_file)
     assert "INJECTED" not in str(excinfo.value)
@@ -156,24 +310,16 @@ def test_client_warns_when_api_key_travels_over_plain_http(caplog: pytest.LogCap
 
 
 def test_from_settings_unwraps_the_secret_key(pdf_file: Path) -> None:
-    seen: dict[str, str | None] = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen["api_key"] = request.headers.get("x-api-key")
-        seen["host"] = request.url.host
-        return httpx.Response(
-            200,
-            json={"status": "success", "document": {"json_content": build_sample_docling_json()}},
-        )
-
+    requests: list[httpx.Request] = []
     settings = Settings(
         docling_serve_url="http://docling.test",
         docling_serve_api_key=SecretStr("from-settings"),
         docling_serve_timeout=12.5,
     )
-    with DoclingServeClient.from_settings(settings, transport=httpx.MockTransport(handler)) as client:
+    transport = _served(_document_response(), requests=requests)
+    with DoclingServeClient.from_settings(settings, transport=transport) as client:
         client.convert(pdf_file)
-    assert seen == {"api_key": "from-settings", "host": "docling.test"}
+    assert {(r.headers.get("x-api-key"), r.url.host) for r in requests} == {("from-settings", "docling.test")}
 
 
 def test_mapper_keeps_pages_headings_and_tables() -> None:
@@ -195,9 +341,30 @@ def test_mapper_keeps_pages_headings_and_tables() -> None:
     assert finding.metadata.extra["section_title"] == "Findings"
 
 
+def test_mapper_names_a_document_schema_newer_than_docling_core_reads() -> None:
+    newer = {**build_sample_docling_json(), "version": "1.99.0"}
+    with pytest.raises(ConversionError, match=r"schema 1\.99\.0, newer than the .* upgrade docling-core"):
+        docling_json_to_document(newer, document_id="doc-1")
+
+
+@pytest.mark.parametrize("version", ["2.0.0-" + LEAK_MARKER, LEAK_MARKER, 199, None])
+def test_mapper_does_not_echo_a_version_that_is_not_a_version(version: object) -> None:
+    tree = {**build_sample_docling_json(), "version": version}
+    with pytest.raises(ConversionError, match="not a valid Docling document") as excinfo:
+        docling_json_to_document(tree, document_id="doc-1")
+    assert LEAK_MARKER not in "".join(traceback.format_exception(excinfo.value))
+
+
 def test_mapper_rejects_invalid_json() -> None:
     with pytest.raises(ConversionError):
         docling_json_to_document({"not": "docling"}, document_id="doc-1")
+
+
+@pytest.mark.parametrize("where", sorted(BROKEN_REFS))
+def test_mapper_reports_a_malformed_tree_without_document_text(where: str) -> None:
+    with pytest.raises(ConversionError, match="not a valid Docling document") as excinfo:
+        docling_json_to_document(build_broken_ref_docling_json(where), document_id="doc-1")
+    assert LEAK_MARKER not in "".join(traceback.format_exception(excinfo.value))
 
 
 @pytest.mark.parametrize(

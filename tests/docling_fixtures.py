@@ -37,6 +37,19 @@ def _prov(page: int) -> ProvenanceItem:
     return ProvenanceItem(page_no=page, bbox=BoundingBox(l=10, t=20, r=200, b=40), charspan=(0, 1))
 
 
+def page_prov(page: int) -> ProvenanceItem:
+    """Provenance placing an item on a page."""
+    return _prov(page)
+
+
+def blank_docling(pages: int) -> DoclingDocument:
+    """An empty document with the given number of pages, for tests that build their own tree."""
+    doc = DoclingDocument(name="synthetic")
+    for page in range(1, pages + 1):
+        doc.add_page(page_no=page, size=Size(width=612, height=792))
+    return doc
+
+
 def sentence_block(prefix: str, words: int) -> str:
     return " ".join(f"{prefix}{i}" for i in range(words))
 
@@ -160,3 +173,50 @@ def build_branch_docling_json() -> dict[str, Any]:
     )
     doc.add_text(label="text", text="bottom left paragraph", parent=section, prov=bottom_left)
     return doc.export_to_dict()
+
+
+def build_table_docling_json(
+    rows: list[list[str]],
+    caption: str | None = None,
+    header_rows: tuple[int, ...] = (0,),
+) -> dict[str, Any]:
+    """One page: a heading above a table with the given cells; ``header_rows`` are marked as column header."""
+    doc = DoclingDocument(name="table")
+    doc.add_page(page_no=1, size=Size(width=612, height=792))
+    heading = doc.add_heading("Schedule", level=1, prov=_prov(1))
+    cells = [
+        TableCell(
+            text=text,
+            start_row_offset_idx=r,
+            end_row_offset_idx=r + 1,
+            start_col_offset_idx=c,
+            end_col_offset_idx=c + 1,
+            column_header=r in header_rows,
+        )
+        for r, row in enumerate(rows)
+        for c, text in enumerate(row)
+    ]
+    data = TableData(num_rows=len(rows), num_cols=len(rows[0]), table_cells=cells)
+    table = doc.add_table(data=data, parent=heading, prov=_prov(1))
+    if caption:
+        table.captions.append(doc.add_text(label=DocItemLabel.CAPTION, text=caption, parent=table).get_ref())
+    return doc.export_to_dict()
+
+
+# Where a reference that points at nothing can sit, and the reference itself
+BROKEN_REFS: dict[str, tuple[tuple[str | int, ...], str]] = {
+    "missing-item": (("body", "children"), "#/texts/999"),
+    "unknown-collection": (("body", "children"), "#/nonsense/0"),
+    "missing-caption": (("tables", 0, "captions"), "#/texts/999"),
+}
+
+
+def build_broken_ref_docling_json(where: str) -> dict[str, Any]:
+    """A table document with one dangling reference, as docling-core cannot walk it."""
+    tree = build_table_docling_json([["a", "b"], ["c", "d"]], caption="SECRET-DOCUMENT-TEXT")
+    path, ref = BROKEN_REFS[where]
+    target: Any = tree
+    for key in path:
+        target = target[key]
+    target.append({"$ref": ref})
+    return tree

@@ -6,6 +6,7 @@ service can take it over later without touching callers.
 
 import logging
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -18,12 +19,20 @@ from data_ingestor.core.exceptions import ConversionError
 
 logger = logging.getLogger(__name__)
 
-CONVERT_PATH = "/v1/convert/file"
+SUBMIT_PATH = "/v1/convert/file/async"
+POLL_PATH = "/v1/status/poll/{task_id}"
+RESULT_PATH = "/v1/result/{task_id}"
 DEFAULT_MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 _OK_STATUSES = frozenset({"success", "partial_success"})
 _MAX_STATUS_CHARS = 32
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
-_CONNECT_RETRIES = 2  # connection-establishment retries only; a request that was sent is never repeated
+_CONNECT_RETRIES = 2  # connection-establishment retries only; the upload is never sent a second time
+_PENDING_STATUSES = frozenset({"pending", "started"})
+_TASK_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")  # the server's ID goes into a URL path
+_LONG_POLL_SECONDS = 10.0  # how long the server is asked to hold a status request
+_MIN_POLL_INTERVAL = 1.0  # docling-serve's local engine answers at once whatever "wait" says
+_MAX_GET_ATTEMPTS = 3  # status and result reads are safe to repeat; the upload is not
+_RETRYABLE_CODES = frozenset({502, 503, 504})
 _FORM_FIELDS = {
     "to_formats": "json",
     "do_ocr": "true",
@@ -59,7 +68,11 @@ def _safe_status(value: object) -> str:
 
 
 class DoclingServeClient:
-    """Calls docling-serve ``POST /v1/convert/file`` and returns the JSON document."""
+    """Converts a file with docling-serve's asynchronous API and returns the JSON document.
+
+    The synchronous endpoint gives up after the server's own limit (120 s by default) while it keeps
+    working on the file, so a long scan could never be converted through it.
+    """
 
     def __init__(
         self,
@@ -74,7 +87,7 @@ class DoclingServeClient:
         Args:
             base_url: docling-serve base URL (http or https), taken from configuration
             api_key: Optional key sent as X-Api-Key when the service requires one
-            timeout: Request timeout in seconds
+            timeout: Seconds one conversion may take, from upload to result
             transport: Optional transport override, used by tests
             max_upload_bytes: Largest file this client will upload
 
@@ -93,6 +106,7 @@ class DoclingServeClient:
             logger.warning("docling-serve API key and documents are sent over plain http; use https")
 
         self._max_upload_bytes = max_upload_bytes
+        self._timeout = timeout
         self._client = httpx.Client(
             base_url=base_url.rstrip("/"),
             headers={"X-Api-Key": api_key} if api_key else {},
@@ -134,14 +148,16 @@ class DoclingServeClient:
     def convert(self, path: Path) -> ConversionResult:
         """Convert a file to Docling JSON.
 
-        Errors never include document text, only the file name, HTTP status or a short
-        sanitised service status.
+        The file is uploaded once, then the task is polled until it finishes or
+        ``timeout`` runs out. Errors never include document text, only the file name,
+        HTTP status or a short sanitised service status.
 
         Raises:
             ConversionError: If the file cannot be read or is over the upload limit, on
-                transport failure, any HTTP status other than 200, or a missing or
-                malformed JSON body
+                transport failure, any HTTP status other than 200, a failed or overdue
+                task, or a missing or malformed JSON body
         """
+        deadline = time.monotonic() + self._timeout
         try:
             size = path.stat().st_size
             handle = path.open("rb")
@@ -152,22 +168,75 @@ class DoclingServeClient:
             if size > self._max_upload_bytes:
                 msg = f"{path.name} is larger than the {self._max_upload_bytes} byte upload limit"
                 raise ConversionError(msg)
-            response = self._post(path.name, handle)
+            task_id = self._submit(path.name, handle)
+        self._wait(task_id, path.name, deadline)
+        response = self._get(RESULT_PATH.format(task_id=task_id), path.name, deadline)
         return self._parse(response, path.name)
 
-    def _post(self, filename: str, handle: BinaryIO) -> httpx.Response:
+    def _submit(self, filename: str, handle: BinaryIO) -> str:
         try:
-            return self._client.post(
-                CONVERT_PATH,
+            response = self._client.post(
+                SUBMIT_PATH,
                 files={"files": (filename, handle, "application/octet-stream")},
                 data=_FORM_FIELDS,
             )
         except (httpx.HTTPError, OSError) as exc:
             msg = f"docling-serve request failed for {filename}: {type(exc).__name__}"
             raise ConversionError(msg) from exc
+        task_id = self._json_object(response, filename).get("task_id")
+        if not isinstance(task_id, str) or not _TASK_ID_RE.fullmatch(task_id):
+            msg = f"docling-serve accepted {filename} without a usable task ID"
+            raise ConversionError(msg)
+        return task_id
+
+    def _wait(self, task_id: str, filename: str, deadline: float) -> None:
+        """Poll the task until it succeeds."""
+        while True:
+            asked = time.monotonic()
+            response = self._get(
+                POLL_PATH.format(task_id=task_id),
+                filename,
+                deadline,
+                params={"wait": max(0.0, min(_LONG_POLL_SECONDS, deadline - asked))},
+            )
+            status = _safe_status(self._json_object(response, filename).get("task_status"))
+            if status in _OK_STATUSES:
+                return
+            if status not in _PENDING_STATUSES:
+                msg = f"docling-serve conversion of {filename} did not produce a document (status={status})"
+                raise ConversionError(msg)
+            pause = min(_MIN_POLL_INTERVAL - (time.monotonic() - asked), deadline - time.monotonic())
+            if pause > 0:
+                time.sleep(pause)
+
+    def _get(
+        self,
+        url: str,
+        filename: str,
+        deadline: float,
+        params: dict[str, float] | None = None,
+    ) -> httpx.Response:
+        """GET a status or result, riding out a few transient failures, never past the deadline."""
+        attempt = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                msg = f"docling-serve did not finish converting {filename} within {self._timeout:g} seconds"
+                raise ConversionError(msg)
+            attempt += 1
+            try:
+                response = self._client.get(url, params=params, timeout=remaining)
+            except httpx.HTTPError as exc:  # an undecodable or looping reply too, not only transport errors
+                if attempt >= _MAX_GET_ATTEMPTS:
+                    msg = f"docling-serve request failed for {filename}: {type(exc).__name__}"
+                    raise ConversionError(msg) from exc
+            else:
+                if response.status_code not in _RETRYABLE_CODES or attempt >= _MAX_GET_ATTEMPTS:
+                    return response
+            time.sleep(max(0.0, min(_MIN_POLL_INTERVAL, deadline - time.monotonic())))
 
     @staticmethod
-    def _parse(response: httpx.Response, filename: str) -> ConversionResult:
+    def _json_object(response: httpx.Response, filename: str) -> dict[str, Any]:
         if response.status_code != httpx.codes.OK:
             msg = f"docling-serve returned HTTP {response.status_code} for {filename}"
             raise ConversionError(msg)
@@ -180,7 +249,10 @@ class DoclingServeClient:
         if not isinstance(body, dict):
             msg = f"docling-serve returned an unexpected JSON shape for {filename}"
             raise ConversionError(msg)
+        return body
 
+    def _parse(self, response: httpx.Response, filename: str) -> ConversionResult:
+        body = self._json_object(response, filename)
         status = _safe_status(body.get("status"))
         document = body.get("document")
         json_content = document.get("json_content") if isinstance(document, dict) else None

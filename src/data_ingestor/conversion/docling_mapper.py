@@ -1,5 +1,6 @@
 """Map a Docling JSON document into this repo's Document and element models."""
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ from docling_core.types.doc import (
     TextItem,
     TitleItem,
 )
+from docling_core.types.doc.document import CURRENT_VERSION
 
 from data_ingestor.core.exceptions import ConversionError
 from data_ingestor.core.metadata_keys import DOCLING_JSON_KEY
@@ -32,6 +34,9 @@ __all__ = ["DOCLING_JSON_KEY", "docling_json_to_document"]
 
 # Metadata key recording the conversion service status (for example "partial_success").
 CONVERSION_STATUS_KEY = "conversion_status"
+
+# What docling-core raises on a malformed tree (a dangling $ref, say), besides validation's ValueError
+TREE_ERRORS = (AttributeError, LookupError, RuntimeError, TypeError, ValueError)
 
 # Order matters: titles, headers, list items, code and formulas are all TextItem subclasses.
 _TEXT_ELEMENT_TYPES: tuple[tuple[type[TextItem], ElementType], ...] = (
@@ -77,21 +82,16 @@ def docling_json_to_document(
             ``REQUIRES_REVIEW`` instead of ``COMPLETED``, because content may be missing.
 
     Raises:
-        ConversionError: If the JSON is not a valid Docling document
+        ConversionError: If the JSON is not a valid Docling document, or uses a document
+            schema newer than the installed docling-core reads
     """
+    _require_readable_version(docling_json.get("version"))
     try:
-        doc = DoclingDocument.model_validate(docling_json)
-    except ValueError as exc:
+        elements = _map_elements(DoclingDocument.model_validate(docling_json), filename)
+    except TREE_ERRORS:
         msg = "Conversion output is not a valid Docling document"
-        raise ConversionError(msg) from exc
-
-    elements: list[DocumentElement] = []
-    section_stack: _SectionStack = []
-
-    for item, tree_depth in doc.iterate_items():
-        element = _item_to_element(item, tree_depth, doc, filename, section_stack)
-        if element is not None:
-            elements.append(element)
+        # No cause: docling-core and pydantic messages can quote document text
+        raise ConversionError(msg) from None
 
     document_metadata = dict(extra_metadata or {})
     document_metadata[DOCLING_JSON_KEY] = docling_json
@@ -104,6 +104,32 @@ def docling_json_to_document(
         elements=elements,
         parser_used="docling-serve",
     )
+
+
+def _require_readable_version(version: object) -> None:
+    """Name a version mismatch, which would otherwise read like a corrupt document.
+
+    docling-serve is deployed separately and can run a newer docling-core than this install.
+    """
+    # Only digits are echoed: anything else could be document text
+    found = re.fullmatch(r"(\d{1,4})\.(\d{1,4})\.\d{1,4}", version) if isinstance(version, str) else None
+    if found and (int(found[1]), int(found[2])) > tuple(int(part) for part in CURRENT_VERSION.split(".")[:2]):
+        msg = (
+            f"Conversion output uses Docling document schema {found[0]}, newer than the {CURRENT_VERSION} "
+            "this install reads; upgrade docling-core"
+        )
+        raise ConversionError(msg)
+
+
+def _map_elements(doc: DoclingDocument, filename: str | None) -> list[DocumentElement]:
+    elements: list[DocumentElement] = []
+    section_stack: _SectionStack = []
+
+    for item, tree_depth in doc.iterate_items():
+        element = _item_to_element(item, tree_depth, doc, filename, section_stack)
+        if element is not None:
+            elements.append(element)
+    return elements
 
 
 def _format_from_filename(filename: str | None) -> DocumentFormat:
