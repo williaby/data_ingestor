@@ -107,7 +107,8 @@ def chunk_directory_lock(output_dir: Path) -> Iterator[None]:
 
     The file is open to its owner only, because anyone who can open it can take the lock and turn
     every run away. So all runs on a directory have to be made by one user (or root). Where another
-    user made the file, remove it while no run is active.
+    user made the file, remove it while no run is active. The file mode gives this on POSIX only: on
+    Windows the directory's access list has to keep other accounts out.
 
     # #CRITICAL: Concurrency: overlapping runs could write consented text back after another run
     # withdrew it, so a second run is refused
