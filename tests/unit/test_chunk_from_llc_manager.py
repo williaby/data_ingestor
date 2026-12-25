@@ -508,6 +508,51 @@ def test_a_file_error_is_reported_without_the_file_name(
     assert PRIVATE_TEXT not in caplog.text
 
 
+def test_a_file_error_with_no_error_number_does_not_stop_the_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    # OSError takes whatever it is given: with two strings, its errno is a string
+    bad = make_document(updated_at=T0)
+    good = make_document(updated_at=T0 + timedelta(hours=1))
+    use_api(monkeypatch, FakeDocumentsApi([bad, good]))
+    pipeline.errors[bad["id"]] = OSError(PRIVATE_TEXT, PRIVATE_TEXT)
+    out = tmp_path / "out"
+
+    result = run(out)
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
+    assert f"{bad['id']}: file operation failed (OSError)" in result.output
+    assert written(out) == {good["id"]}
+    assert PRIVATE_TEXT not in result.output
+
+
+def test_a_time_without_a_zone_among_zoned_ones_does_not_stop_the_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    taxed = make_tax_return(consent_on_file=True, updated_at=T0)
+    api = FakeDocumentsApi([taxed])
+    use_api(monkeypatch, api)
+    out = tmp_path / "out"
+    write_consented_set(out, taxed)
+    api.set_consent(taxed["id"], False)
+    odd = api.add(make_document(updated_at=T0))
+    odd["updated_at"] = "2026-03-01T13:00:00"  # read as UTC
+
+    result = run(out)
+
+    assert result.exit_code == 0, f"{result.output}{result.exception!r}"
+    assert load(out, taxed["id"])["chunks"] == []
+    assert odd["id"] in written(out)
+    assert next_mark(result) == "2026-03-01T12:55:00+00:00"
+
+
 # --- documents that can never be chunked -----------------------------------------------
 
 NO_PAGES = "the document has no pages"

@@ -22,7 +22,7 @@ from types import TracebackType
 from typing import Any, Self
 
 import httpx
-from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
+from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError, field_validator
 
 from data_ingestor.core.config import Settings
 from data_ingestor.core.exceptions import ConfigurationError, DocumentNotFoundError, DocumentSourceError
@@ -84,6 +84,13 @@ class DocumentRecord(BaseModel):
     file_size: int | None = None
     created_at: datetime
     updated_at: datetime
+
+    @field_validator("created_at", "updated_at")
+    @classmethod
+    def _zoned(cls, value: datetime) -> datetime:
+        # A time without a zone is read as UTC. Left as it is, one among zoned ones cannot be
+        # compared or sorted, which would end the whole run with a TypeError.
+        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
     def document_fields(self, sha256: str | None = None) -> dict[str, Any]:
         """Return the document-level fields a chunk set carries.

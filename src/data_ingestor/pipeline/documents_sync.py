@@ -391,7 +391,10 @@ def failure_reason(exc: Exception) -> str:
     if isinstance(exc, DataIngestorError):
         return str(exc)
     if isinstance(exc, OSError):
-        detail = f": {os.strerror(exc.errno)}" if exc.errno else ""
+        # errno is whatever the raiser passed (two strings make it a string), and this must not
+        # raise: it runs while a failure is being recorded, so an error here would end the run
+        known = isinstance(exc.errno, int) and 0 < exc.errno < 2**31
+        detail = f": {os.strerror(exc.errno)}" if known else ""
         return f"file operation failed ({type(exc).__name__}{detail})"
     return f"unexpected {type(exc).__name__}"
 
