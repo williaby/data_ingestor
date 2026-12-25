@@ -301,8 +301,13 @@ class _LosslessChunker(HybridChunker):
         prefix = "\n".join([*before, header, separator, ""])
         # With no data row, docling-core cuts the header row itself apart and repeats separator rows
         fits = bool(rows) and all(self.tokenizer.count_tokens(prefix + row) <= available_length for row in rows)
-        if not header or fits:
+        if not header:
             return super().segment(doc_chunk, available_length, doc_serializer)
+        if fits:
+            # docling-core takes every line after the header for a row, so it would split the table by columns
+            # (keeping only the first) to fit a long footnote. It gets the table alone.
+            table = doc_chunk.model_copy(update={"text": "\n".join([*before, header, separator, *rows])})
+            return self._with_notes(super().segment(table, available_length, doc_serializer), after, available_length)
 
         pieces: list[str] = []
         for labels, value in _labelled_cells(before, header, rows, after):
@@ -315,6 +320,17 @@ class _LosslessChunker(HybridChunker):
                 labels, value = "", line
             pieces += self._pack([value], available_length, prefix=labels)
         return [part.rstrip("\n") for part in self._pack([piece + "\n" for piece in pieces], available_length)]
+
+    def _with_notes(self, parts: list[str], after: list[str], available_length: int) -> list[str]:
+        """Add the lines that follow a table to its parts: to the last one if they fit, else after it."""
+        notes = [line for line in after if line.strip()]
+        if not notes:
+            return parts
+        joined = "\n".join([parts[-1].rstrip("\n"), "", *notes])
+        if self.tokenizer.count_tokens(joined) <= available_length:
+            return [*parts[:-1], joined]
+        packed = self._pack([note + "\n" for note in notes], available_length)
+        return parts + [part.rstrip("\n") for part in packed]
 
     def _pack(self, lines: list[str], available_length: int, prefix: str = "") -> list[str]:
         packer = LineBasedTokenChunker(

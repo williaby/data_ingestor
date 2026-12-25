@@ -410,6 +410,21 @@ def test_footnote_that_starts_with_a_pipe_is_not_read_as_a_table_row(note: str) 
     assert note in [line for chunk in chunks for line in chunk.content.split("\n")]
 
 
+@pytest.mark.parametrize("opening", ["The amounts below", "| The amounts below"], ids=["plain", "pipe"])
+def test_footnote_longer_than_the_cap_costs_the_table_no_column(opening: str) -> None:
+    """docling-core would read it as a row too wide for the header, and split the table by columns."""
+    note = opening + " " + " ".join(f"w{i}" for i in range(60))
+    tree = build_table_docling_json([["Payer", "Amount"], ["Bank", "100"]], footnote=note)
+
+    chunks = HybridDocumentChunker(WordTokenizer(max_tokens=32)).chunk_document(_document(tree))
+
+    assert all(chunk.token_count is not None and chunk.token_count <= 32 for chunk in chunks)
+    lines = "\n".join(chunk.content for chunk in chunks).split("\n")
+    assert "| Payer | Amount |" in lines
+    assert "| Bank | 100 |" in lines
+    assert set(note.split()) <= set(" ".join(lines).split())
+
+
 @pytest.mark.parametrize("line_break", ["\r", "\r\n", "\x0c", "\u2028"], ids=["cr", "crlf", "form-feed", "u2028"])
 def test_line_break_characters_in_a_cell_do_not_split_its_row(line_break: str) -> None:
     descriptions = [(" ".join([f"a{i}"] * (i % 5 + 1)), " ".join([f"b{i}"] * (i % 3 + 1))) for i in range(20)]
