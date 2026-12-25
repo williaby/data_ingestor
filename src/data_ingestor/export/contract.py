@@ -33,7 +33,7 @@ def _hyphenated_uuid(value: str) -> str:
     if not valid:
         msg = "must be a hyphenated UUID"
         raise ValueError(msg)
-    return value
+    return value.lower()  # so that the checks across fields compare UUIDs, not spellings
 
 
 UuidText = Annotated[str, AfterValidator(_hyphenated_uuid), Field(json_schema_extra={"format": "uuid"})]

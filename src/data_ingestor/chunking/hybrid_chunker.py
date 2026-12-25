@@ -18,11 +18,11 @@ from docling_core.transforms.chunker.hierarchical_chunker import DocChunk
 from docling_core.transforms.chunker.hybrid_chunker import HybridChunker
 from docling_core.transforms.chunker.tokenizer.base import BaseTokenizer
 from docling_core.transforms.chunker.tokenizer.huggingface import HuggingFaceTokenizer
-from docling_core.types.doc import DoclingDocument
+from docling_core.types.doc import DocItem, DoclingDocument
 from transformers import AutoTokenizer
 
 from data_ingestor.core.config import Settings
-from data_ingestor.core.exceptions import ChunkingError
+from data_ingestor.core.exceptions import ChunkingError, UnsupportedDocumentError
 from data_ingestor.core.metadata_keys import DOCLING_JSON_KEY
 from data_ingestor.core.models import Chunk, Document
 
@@ -134,12 +134,14 @@ class HybridDocumentChunker:
         """Chunk a Document produced by ``docling_json_to_document``.
 
         Raises:
+            UnsupportedDocumentError: If nothing in the Docling tree has a page number
             ChunkingError: If required document metadata is missing or invalid, the
                 Docling tree is missing or invalid, any chunk has no page, or a chunk
                 cannot be brought under the token cap
         """
         self._require_document_metadata(document)
         docling_doc = self._load_tree(document)
+        self._require_pages(docling_doc, document.document_id)
 
         chunks: list[Chunk] = []
         for dl_chunk in self._docling_chunks(docling_doc, document.document_id):
@@ -168,6 +170,14 @@ class HybridDocumentChunker:
             # The validation message can quote document text, so it is not forwarded
             msg = f"Document {document.document_id} carries an invalid Docling tree"
             raise ChunkingError(msg) from exc
+
+    @staticmethod
+    def _require_pages(docling_doc: DoclingDocument, document_id: str) -> None:
+        # A source without pages (plain text, DOCX) gives no item a page; retrying cannot change that
+        items = [item for item, _ in docling_doc.iterate_items(traverse_pictures=True) if isinstance(item, DocItem)]
+        if items and not any(item.prov for item in items):
+            msg = f"Document {document_id} has no page numbers, which every chunk must cite, so it cannot be chunked"
+            raise UnsupportedDocumentError(msg)
 
     def _docling_chunks(self, docling_doc: DoclingDocument, document_id: str) -> list[DocChunk]:
         with warnings.catch_warnings(record=True) as caught:

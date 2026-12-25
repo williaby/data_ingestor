@@ -47,6 +47,7 @@ class Pipeline:
         self.converted: list[str] = []
         self.status = "success"
         self.errors: dict[str, Exception] = {}
+        self.pageless: set[str] = set()  # converted without page numbers, as a text file is
         self.on_convert: Callable[[Path], None] | None = None
 
 
@@ -71,7 +72,8 @@ def pipeline(monkeypatch: pytest.MonkeyPatch) -> Pipeline:
                 state.on_convert(path)
             if path.stem in state.errors:
                 raise state.errors[path.stem]
-            return ConversionResult(build_sample_docling_json(), state.status, path.name)
+            tree = build_sample_docling_json(with_pages=path.stem not in state.pageless)
+            return ConversionResult(tree, state.status, path.name)
 
     def fake_load_tokenizer(_name: str, _max_tokens: int, revision: str | None = None) -> WordTokenizer:
         return WordTokenizer(max_tokens=64)
@@ -577,6 +579,26 @@ def test_an_unsupported_document_is_listed_apart_and_does_not_fail_the_run_or_ho
     assert f"Unsupported {pageless['id']}: {NO_PAGES}" in result.output
     assert "unsupported 1, failed 0" in result.output
     assert next_mark(result) == "2026-03-01T14:55:00+00:00"
+
+
+def test_a_document_without_page_numbers_is_reported_unsupported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    pageless = make_document(updated_at=T0, mime_type="text/plain")
+    use_api(monkeypatch, FakeDocumentsApi([pageless]))
+    pipeline.pageless.add(pageless["id"])
+    out = tmp_path / "out"
+
+    result = run(out)
+
+    assert result.exit_code == 0, result.output
+    assert written(out) == set()
+    assert f"Unsupported {pageless['id']}: " in result.output
+    assert "has no page numbers" in result.output
+    assert "unsupported 1, failed 0" in result.output
 
 
 def chunked_then_unsupported(

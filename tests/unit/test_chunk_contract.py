@@ -57,6 +57,8 @@ def _as_audio(chunk_set: ChunkSet) -> None:
 
 # Each breaks one rule of chunk-embed-contract.md sections 3.1 to 3.4. The second value says whether
 # the JSON Schema can express the rule; rules that compare values cannot.
+CASED_ID = "a1111111-1111-4111-8111-111111111111"
+
 BROKEN: list[tuple[str, Callable[[ChunkSet], object], bool]] = [
     ("missing score key", lambda s: s["chunks"][0].pop("trust_score"), True),
     ("partly scored", lambda s: s["chunks"][0].update(trust_score=0.5), True),
@@ -76,6 +78,11 @@ BROKEN: list[tuple[str, Callable[[ChunkSet], object], bool]] = [
     ("pages reversed", lambda s: s["chunks"][0].update(page_range=[2, 1]), False),
     ("wrong total", lambda s: s.update(total_chunks=5), False),
     ("duplicate chunk id", lambda s: s["chunks"][1].update(chunk_id=s["chunks"][0]["chunk_id"]), False),
+    (
+        "chunk ids that differ only in letter case",
+        lambda s: [c.update(chunk_id=i) for c, i in zip(s["chunks"], (CASED_ID, CASED_ID.upper()), strict=True)],
+        False,
+    ),
     ("other document", lambda s: s["chunks"][0].update(document_id=DOC_FIELDS["entity_id"]), False),
     ("half the set scored", lambda s: _scored(s["chunks"][0]), False),
 ]
@@ -94,6 +101,13 @@ def test_a_fully_scored_set_and_an_audio_set_pass() -> None:
     audio = _valid()
     _as_audio(audio)
     validate_chunk_set(audio)
+
+
+def test_the_letter_case_of_a_uuid_does_not_matter() -> None:
+    chunk_set = _valid()
+    chunk_set["chunks"][0]["document_id"] = DOC_ID.upper()
+    chunk_set["trace_id"] = chunk_set["trace_id"].upper()
+    validate_chunk_set(chunk_set)
 
 
 @pytest.mark.parametrize(("name", "breaker", "_in_schema"), BROKEN, ids=[b[0] for b in BROKEN])
