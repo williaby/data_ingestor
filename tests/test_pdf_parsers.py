@@ -5,11 +5,14 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import fitz  # PyMuPDF  # type: ignore[import-untyped]
 import pytest
 
+from data_ingestor.chunking import TokenChunker
 from data_ingestor.core.exceptions import ParserError
-from data_ingestor.core.models import Document, DocumentElement, DocumentFormat, ElementType
+from data_ingestor.core.models import Document, DocumentElement, DocumentFormat, ElementType, ProcessingStatus
 from data_ingestor.parsers.pdf_parser import MarkerParser, PyMuPDF4LLMParser, PyMuPDFParser
+from data_ingestor.pipeline.router import DocumentRouter
 
 # The marker-pdf package is an optional extra (advanced-pdf) that is not always
 # installed. Tests that import or patch the real marker package require it.
@@ -1161,3 +1164,385 @@ class TestMarkerParserHelperMethods:
         if elements:
             # Just verify parsing doesn't crash
             assert len(elements) > 0
+
+
+def _write_report_pdf(path: Path) -> None:
+    """Three made-up pages: headings and a seven-row ruled table first, then one line of text each."""
+    rows = [("Box", "Description", "Amount")]
+    rows += [(str(number), f"Made-up item {number}", f"{number * 100}.00") for number in range(1, 8)]
+    columns = [72, 150, 350, 450]
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        for y, size, text in [(60, 24, "Made Up Statement"), (90, 14, "Fourth Level Heading")]:
+            page.insert_text((72, y), text, fontsize=size)
+        for number in range(8):
+            line = f"Ordinary body text line {number} of the statement."
+            page.insert_text((72, 120 + number * 14), line, fontsize=10)
+        top = 260
+        for r, row in enumerate(rows):
+            for c, cell in enumerate(row):
+                page.insert_text((columns[c] + 4, top + r * 18 + 13), cell, fontsize=10)
+        for r in range(len(rows) + 1):
+            page.draw_line((columns[0], top + r * 18), (columns[-1], top + r * 18))
+        for x in columns:
+            page.draw_line((x, top), (x, top + len(rows) * 18))
+        pdf.new_page().insert_text((72, 100), "Words on the second page.", fontsize=10)
+        pdf.new_page().insert_text((72, 100), "Words on the third page.", fontsize=10)
+        pdf.save(path)
+
+
+class TestPyMuPDF4LLMPagesAndTables:
+    """The default parser's output can be cited by page and keeps tables whole."""
+
+    def test_elements_and_chunks_carry_page_numbers(self, tmp_path: Path) -> None:
+        """Every element and chunk knows its page, and page_count is recorded."""
+        pdf_path = tmp_path / "report.pdf"
+        _write_report_pdf(pdf_path)
+        document = Document(source_path=str(pdf_path), format=DocumentFormat.PDF)
+
+        result = PyMuPDF4LLMParser().parse(document)
+
+        assert result.success is True, result.error_message
+        assert result.metadata["page_count"] == 3
+        pages = {e.content: e.page_number for e in result.elements}
+        assert pages["Words on the second page."] == 2
+        assert pages["Words on the third page."] == 3
+        assert {e.metadata.page_number for e in result.elements} == {1, 2, 3}
+        assert "Words on the third page." in (result.raw_content or "")
+
+        document.elements = result.elements
+        chunks = TokenChunker(chunk_size=40, chunk_overlap=0).chunk_document(document)
+        assert chunks
+        # TokenChunker keeps a table chunk's page in its metadata, not in start_page
+        assert all(chunk.start_page or chunk.metadata.get("page_number") for chunk in chunks)
+
+    def test_table_is_one_element_and_one_chunk(self, tmp_path: Path) -> None:
+        """Rows stay with their header, even when the table is larger than the chunk size."""
+        pdf_path = tmp_path / "report.pdf"
+        _write_report_pdf(pdf_path)
+        document = Document(source_path=str(pdf_path), format=DocumentFormat.PDF)
+
+        document.elements = PyMuPDF4LLMParser().parse(document).elements
+
+        tables = [e for e in document.elements if e.element_type == ElementType.TABLE]
+        assert len(tables) == 1
+        lines = tables[0].content.split("\n")
+        assert lines[0] == "|Box|Description|Amount|"
+        assert lines[-1] == "|7|Made-up item 7|700.00|"
+        chunks = TokenChunker(chunk_size=40, chunk_overlap=0).chunk_document(document)
+        with_header = [c for c in chunks if "|Box|" in c.content]
+        assert len(with_header) == 1
+        assert "|7|Made-up item 7|700.00|" in with_header[0].content
+
+
+class TestMarkdownToElements:
+    """One markdown reader for both markdown-producing parsers; none of this needs Marker installed."""
+
+    @pytest.mark.parametrize("line", ["{2023} is the tax year shown", "{5} dependents claimed", "{0}"])
+    def test_braces_in_text_are_not_a_page_marker(self, line: str) -> None:
+        """Only Marker's separator, braces followed by a row of dashes, moves to another page."""
+        separator = "-" * 48
+        markdown = f"{{0}}{separator}\n\n{line}\n\nNext paragraph\n\n{{1}}{separator}\n\nSecond page"
+
+        elements = MarkerParser()._markdown_to_elements(markdown)
+
+        assert [(e.content, e.page_number) for e in elements] == [
+            (line, 1),
+            ("Next paragraph", 1),
+            ("Second page", 2),
+        ]
+
+    def test_page_markers_are_read_only_from_marker_output(self) -> None:
+        """PyMuPDF4LLM is given each page number, so a marker-like line there is text."""
+        line = "{7}" + "-" * 48
+
+        elements = PyMuPDF4LLMParser()._markdown_to_elements(line, 2)
+
+        assert [(e.content, e.page_number) for e in elements] == [(line, 2)]
+
+    @pytest.mark.parametrize("formula", ["$$", "$$$$", "$$   $$"])
+    def test_empty_math_is_skipped(self, formula: str) -> None:
+        """An empty formula block must not fail the whole parse."""
+        elements = MarkerParser()._markdown_to_elements(f"Before\n\n{formula}\n\nAfter")
+
+        assert [e.content for e in elements] == ["Before", "After"]
+
+    @pytest.mark.parametrize("parser_class", [PyMuPDF4LLMParser, MarkerParser])
+    def test_heading_levels_one_to_six(self, parser_class: type) -> None:
+        """Deeper headings are headings, without their hashes, and keep their level."""
+        markdown = "\n".join(f"{'#' * level} Level {level}" for level in range(1, 7)) + "\n#hashtag\n####### seven"
+
+        elements = parser_class()._markdown_to_elements(markdown)
+
+        assert [(e.element_type, e.content, e.metadata.category_depth) for e in elements[:6]] == [
+            (ElementType.TITLE if level == 1 else ElementType.HEADING, f"Level {level}", level) for level in range(1, 7)
+        ]
+        assert [e.element_type for e in elements[6:]] == [ElementType.PARAGRAPH, ElementType.PARAGRAPH]
+
+    def test_marker_keeps_heading_levels_when_enhancing_metadata(self) -> None:
+        """A level read from the markdown is not flattened to 2, and nests the text under it."""
+        parser = MarkerParser()
+        elements = parser._markdown_to_elements("## Two\n### Three\nUnder three\n## Other\nUnder other")
+
+        enhanced = parser._enhance_element_metadata(elements, {})
+
+        assert [e.metadata.category_depth for e in enhanced] == [2, 3, None, 2, None]
+        assert enhanced[2].metadata.parent_id == enhanced[1].metadata.element_id
+        assert enhanced[4].metadata.parent_id == enhanced[3].metadata.element_id
+
+    def test_a_pipe_in_a_sentence_is_not_a_table(self) -> None:
+        """A table has outer pipes or a separator row."""
+        line = "Name: Jane Example | Reference 000-00"
+
+        elements = MarkerParser()._markdown_to_elements(f"{line}\n\n---\n")
+
+        assert [(e.element_type, e.content) for e in elements] == [
+            (ElementType.PARAGRAPH, line),
+            (ElementType.PARAGRAPH, "---"),
+        ]
+
+    def test_table_without_outer_pipes(self) -> None:
+        """A header followed by a separator row is a table."""
+        elements = MarkerParser()._markdown_to_elements("Box | Amount\n--- | ---\n1 | 100.00\nAfter the table")
+
+        assert [(e.element_type, e.content) for e in elements] == [
+            (ElementType.TABLE, "Box | Amount\n--- | ---\n1 | 100.00"),
+            (ElementType.PARAGRAPH, "After the table"),
+        ]
+
+    def test_image_links_are_not_text(self) -> None:
+        """Marker writes a link for each picture; on a scanned page it is the only line."""
+        separator = "-" * 48
+
+        elements = MarkerParser()._markdown_to_elements(f"{{0}}{separator}\n\n![](_page_0_Picture_1.jpeg)\n")
+
+        assert elements == []
+
+
+class TestMarkerReportsGaps:
+    """Marker's result names pages it gave no text for, like the other parsers."""
+
+    def test_page_with_only_a_picture_is_reported(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """page_count comes from the file, so a last page Marker skipped is not forgotten."""
+        monkeypatch.delenv("MARKER_USE_LLM", raising=False)
+        pdf_path = tmp_path / "two.pdf"
+        with fitz.open() as pdf:
+            pdf.new_page().insert_text((72, 100), "Made-up words")
+            pdf.new_page()
+            pdf.save(pdf_path)
+        separator = "-" * 48
+        markdown = f"{{0}}{separator}\n\nMade-up words\n\n{{1}}{separator}\n\n![](_page_1_Picture_0.jpeg)"
+        output = MagicMock(markdown=markdown, images={}, metadata={})
+
+        with patch.dict(sys.modules, _fake_marker_modules()):
+            parser = MarkerParser()
+            parser._marker_available = True
+            with patch.object(parser, "_process_without_llm", return_value=output):
+                result = parser.parse(Document(source_path=str(pdf_path), format=DocumentFormat.PDF))
+
+        assert result.success is True, result.error_message
+        assert result.metadata["page_count"] == 2
+        assert result.metadata["pages_without_text"] == [2]
+        assert "page(s) 2" in result.warnings[0]
+
+
+class TestPyMuPDF4LLMKeepsTextLayer:
+    """A page the markdown extraction returns nothing for is not lost if it has a text layer."""
+
+    def test_searchable_scan_and_shaded_pages_keep_their_text(self, tmp_path: Path) -> None:
+        """pymupdf4llm skips text lying over a picture or shading; the plain text layer is used."""
+        pdf_path = tmp_path / "packet.pdf"
+        picture = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 60, 80), False)
+        picture.clear_with(200)
+        with fitz.open() as pdf:
+            pdf.new_page().insert_text((72, 100), "Made-up cover letter")
+            scan = pdf.new_page()
+            scan.insert_image(scan.rect, pixmap=picture)
+            scan.insert_text((72, 100), "Made-up scanned wages", render_mode=3)  # invisible OCR layer
+            shaded = pdf.new_page()
+            for row in range(5):
+                shaded.draw_rect(fitz.Rect(60, 86 + row * 20, 400, 104 + row * 20), fill=(0.9, 0.9, 0.9))
+                shaded.insert_text((72, 100 + row * 20), f"Made-up shaded amount {row}")
+            pdf.save(pdf_path)
+
+        router = DocumentRouter()
+        router.parser_registry.register(PyMuPDF4LLMParser(), [DocumentFormat.PDF])
+        document, result = router.process_document(source_path=pdf_path)
+
+        by_page = {page: " ".join(e.content for e in result.elements if e.page_number == page) for page in (1, 2, 3)}
+        assert by_page[1] == "Made-up cover letter"
+        assert by_page[2] == "Made-up scanned wages"
+        assert all(f"Made-up shaded amount {row}" in by_page[3] for row in range(5))
+        assert "Made-up scanned wages" in (result.raw_content or "")
+        assert document.status == ProcessingStatus.REQUIRES_REVIEW
+        assert document.metadata["pages_from_text_layer"] == [2, 3]
+        assert "pages_without_text" not in document.metadata
+        assert "page(s) 2, 3" in document.metadata["parser_warnings"][0]
+
+    def test_lines_left_out_of_a_page_are_added_to_it(self, tmp_path: Path) -> None:
+        """Part of a page can go missing: a sideways label and text over a picture, beside text that is kept."""
+        pdf_path = tmp_path / "form.pdf"
+        _write_report_pdf(pdf_path)
+        picture = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 60, 80), False)
+        picture.clear_with(200)
+        with fitz.open(pdf_path) as pdf:
+            pdf[1].insert_text((40, 500), "Made-up sideways label 4321", rotate=90)
+            pdf[2].insert_image(fitz.Rect(50, 300, 550, 700), pixmap=picture)
+            pdf[2].insert_text((72, 400), "Made-up account over the picture 7788")
+            pdf.saveIncr()
+
+        router = DocumentRouter()
+        router.parser_registry.register(PyMuPDF4LLMParser(), [DocumentFormat.PDF])
+        document, result = router.process_document(source_path=pdf_path)
+
+        by_page = {page: "\n".join(e.content for e in result.elements if e.page_number == page) for page in (1, 2, 3)}
+        assert "Made-up sideways label 4321" in by_page[2]
+        assert "Made-up account over the picture 7788" in by_page[3]
+        assert by_page[2].count("Words on the second page.") == 1
+        assert by_page[3].count("Words on the third page.") == 1
+        assert "Made-up sideways label 4321" in (result.raw_content or "")
+        assert [e.element_type for e in result.elements].count(ElementType.TABLE) == 1
+        assert document.status == ProcessingStatus.REQUIRES_REVIEW
+        assert document.metadata["pages_from_text_layer"] == [2, 3]
+
+    def test_repeated_merged_cells_do_not_hide_a_left_out_line(self, tmp_path: Path) -> None:
+        """Markdown writes a merged cell once for each column, so counting letters alone would miss the loss."""
+        pdf_path = tmp_path / "merged.pdf"
+        columns, rows = [72, 220, 370, 520], [100, 122, 144, 166]
+        with fitz.open() as pdf:
+            page = pdf.new_page()
+            for y in rows:
+                page.draw_line((columns[0], y), (columns[-1], y))
+            for x in columns:
+                page.draw_line((x, rows[0]), (x, rows[2] if x in columns[1:-1] else rows[-1]))  # last row is one cell
+            for r, row in enumerate([("Box", "Item", "Amount"), ("7", "Fees", "100")]):
+                for c, cell in enumerate(row):
+                    page.insert_text((columns[c] + 4, rows[r] + 15), cell)
+            page.insert_text((76, rows[2] + 15), "Qualified dividends and capital gain schedule")
+            page.insert_text((40, 500), "Deceased filed", rotate=90)  # every letter also occurs in the cell
+            pdf.save(pdf_path)
+
+        result = PyMuPDF4LLMParser().parse(Document(source_path=str(pdf_path), format=DocumentFormat.PDF))
+
+        assert result.elements[0].content.count("Qualified dividends") == 3  # what hides the loss
+        assert [e.content for e in result.elements[1:]] == ["Deceased filed"]
+        assert result.metadata["pages_from_text_layer"] == [1]
+
+    def test_a_link_target_is_not_read_as_part_of_the_line(self, tmp_path: Path) -> None:
+        """A link's target is written inside the line, which must not make the line look left out."""
+        pdf_path = tmp_path / "link.pdf"
+        with fitz.open() as pdf:
+            page = pdf.new_page()
+            width = fitz.get_text_length("made-up guidance", fontname="hebo")
+            page.insert_text((72, 100), "made-up guidance", fontname="hebo")
+            page.insert_text((72 + width, 100), "-notes")  # one word across the link and the text after it
+            box = fitz.Rect(72, 90, 72 + width, 104)
+            page.insert_link({"kind": fitz.LINK_URI, "from": box, "uri": "https://example.test/a_(b)?q=1"})
+            pdf.save(pdf_path)
+
+        result = PyMuPDF4LLMParser().parse(Document(source_path=str(pdf_path), format=DocumentFormat.PDF))
+
+        assert "(https://example.test/a_(b)?q=1)" in result.elements[0].content
+        assert len(result.elements) == 1
+        assert result.warnings == []
+
+    def test_text_drawn_twice_for_bold_or_shadow_is_not_counted_as_left_out(self, tmp_path: Path) -> None:
+        """The text layer holds both copies of a doubled heading and the markdown one: nothing is missing."""
+        pdf_path = tmp_path / "bold.pdf"
+        with fitz.open() as pdf:
+            page = pdf.new_page()
+            page.insert_text((72, 100), "Made Up Shadow Heading", fontsize=18, color=(0.6, 0.6, 0.6))
+            page.insert_text((73.5, 101.5), "Made Up Shadow Heading", fontsize=18)
+            page.insert_text((72, 140), "Ordinary made-up body text.")
+            pdf.save(pdf_path)
+
+        result = PyMuPDF4LLMParser().parse(Document(source_path=str(pdf_path), format=DocumentFormat.PDF))
+
+        assert [e.content for e in result.elements].count("Ordinary made-up body text.") == 1
+        assert sum("Shadow Heading" in e.content for e in result.elements) == 1
+        assert result.warnings == []
+        assert "pages_from_text_layer" not in result.metadata
+
+    def test_a_left_out_stamp_whose_letters_are_in_the_body_adds_only_the_stamp(self, tmp_path: Path) -> None:
+        """The stamp looks present in the body, which must not bring the whole page back a second time."""
+        pdf_path = tmp_path / "will.pdf"
+        body = ["Made-up last will of Jane Roe.", "Keep one copy with the executor.", "The house passes to Sam."]
+        with fitz.open() as pdf:
+            page = pdf.new_page()
+            for number, line in enumerate(body):
+                page.insert_text((72, 100 + number * 40), line)
+            page.insert_text((40, 500), "COPY", rotate=90)
+            pdf.save(pdf_path)
+
+        result = PyMuPDF4LLMParser().parse(Document(source_path=str(pdf_path), format=DocumentFormat.PDF))
+
+        contents = [e.content for e in result.elements]
+        assert contents.count("COPY") == 1
+        assert [sum(content.count(line) for content in contents) for line in body] == [1, 1, 1]
+
+    def test_a_left_out_amount_that_repeats_a_kept_one_is_the_only_one_added(self, tmp_path: Path) -> None:
+        """Two boxes hold the same amount and one of them is dropped, with its label."""
+        pdf_path = tmp_path / "statement.pdf"
+        kept = ["Box 1 wages paid by Acme", "85,000.00", "Box 2 federal tax withheld", "12,400.00"]
+        with fitz.open() as pdf:
+            page = pdf.new_page()
+            for number, line in enumerate(kept):
+                page.insert_text((72, 100 + number * 30), line)
+            for row, text in enumerate(["Box 3 social security wages", "85,000.00"]):
+                page.draw_rect(fitz.Rect(66, 286 + row * 20, 300, 304 + row * 20), fill=(0.9, 0.9, 0.9))
+                page.insert_text((72, 300 + row * 20), text)
+            pdf.save(pdf_path)
+
+        result = PyMuPDF4LLMParser().parse(Document(source_path=str(pdf_path), format=DocumentFormat.PDF))
+
+        text = "\n".join(e.content for e in result.elements)
+        assert {line: text.count(line) for line in [*kept, "Box 3 social security wages"]} == {
+            "Box 1 wages paid by Acme": 1,
+            "85,000.00": 2,
+            "Box 2 federal tax withheld": 1,
+            "12,400.00": 1,
+            "Box 3 social security wages": 1,
+        }
+
+    def test_text_added_from_the_text_layer_has_its_ligatures_spelled_out(self, tmp_path: Path) -> None:
+        """A ligature character would keep the words from being found by a search."""
+        pdf_path = tmp_path / "ligatures.pdf"
+        font = fitz.Font("helv")
+        with fitz.open() as pdf:
+            page = pdf.new_page()
+            writer = fitz.TextWriter(page.rect)
+            writer.append((72, 90), "An ordinary line of made-up body text.", font=font, fontsize=11)
+            for row, text in enumerate(["The \ufb01nancial of\ufb01ce reported 4,200", "Cash\ufb02ow bene\ufb01t"]):
+                page.draw_rect(fitz.Rect(66, 186 + row * 20, 460, 204 + row * 20), fill=(0.9, 0.9, 0.9))
+                writer.append((72, 200 + row * 20), text, font=font, fontsize=11)
+            writer.write_text(page)
+            pdf.save(pdf_path)
+
+        result = PyMuPDF4LLMParser().parse(Document(source_path=str(pdf_path), format=DocumentFormat.PDF))
+
+        text = "\n".join(e.content for e in result.elements)
+        assert result.metadata["pages_from_text_layer"] == [1]
+        assert "financial office" in text
+        assert "Cashflow benefit" in text
+
+    def test_amounts_in_the_first_row_of_a_table_keep_their_commas_and_points(self, tmp_path: Path) -> None:
+        """pymupdf4llm turns off a MuPDF correction, which scrambled the punctuation of a first row."""
+        pdf_path = tmp_path / "schedule.pdf"
+        rows = [("Interest, First Bank", "1,250.00", "1,310.25"), ("Total", "3,650.50", "3,823.00")]
+        columns = [72, 260, 370, 480]
+        with fitz.open() as pdf:
+            page = pdf.new_page()
+            for number in range(len(rows) + 1):
+                page.draw_line((columns[0], 100 + number * 22), (columns[-1], 100 + number * 22))
+            for x in columns:
+                page.draw_line((x, 100), (x, 100 + len(rows) * 22))
+            for number, row in enumerate(rows):
+                for column, cell in enumerate(row):
+                    page.insert_text((columns[column] + 4, 115 + number * 22), cell)
+            pdf.save(pdf_path)
+
+        result = PyMuPDF4LLMParser().parse(Document(source_path=str(pdf_path), format=DocumentFormat.PDF))
+
+        text = "\n".join(e.content for e in result.elements)
+        for cell in (cell for row in rows for cell in row):
+            assert cell in text

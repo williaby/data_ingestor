@@ -82,7 +82,6 @@ from data_ingestor.core.config import Settings
 
 settings = Settings(
     max_file_size_mb=100,  # Limit file sizes
-    enable_ocr=False,      # Disable OCR for untrusted content
     validate_strict=True,   # Strict validation mode
 )
 ```

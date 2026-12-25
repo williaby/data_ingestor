@@ -74,9 +74,20 @@ class BaseParser(ABC):
         Returns:
             True if document is valid, False otherwise
         """
+        return self.validation_error(document) is None
+
+    def validation_error(self, document: Document) -> str | None:
+        """Say why this parser cannot process a document.
+
+        Args:
+            document: Document to validate
+
+        Returns:
+            The reason, without any document content, or None if the document is valid
+        """
         # Check format support
         if not self.supports_format(document.format):
-            return False
+            return f"does not support {document.format.value} files"
 
         # Check source exists
         # #CRITICAL: External Resources: File existence check has race condition
@@ -84,7 +95,7 @@ class BaseParser(ABC):
         if document.source_path:
             path = Path(document.source_path)
             if not path.exists() or not path.is_file():
-                return False
+                return "the file does not exist or is not a regular file"
 
         # Check file size if configured
         max_size = self.config.get("max_file_size_mb")
@@ -92,9 +103,9 @@ class BaseParser(ABC):
             path = Path(document.source_path)
             size_mb = path.stat().st_size / (1024 * 1024)
             if size_mb > max_size:
-                return False
+                return f"the file is {size_mb:.1f} MB, over the {max_size} MB limit"
 
-        return True
+        return None
 
     def get_priority(self) -> int:
         """Get parser priority (lower = higher priority).

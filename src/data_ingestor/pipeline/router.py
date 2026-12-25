@@ -1,6 +1,5 @@
 """Document router for selecting appropriate parsers."""
 
-import contextlib
 import hashlib
 import logging
 from pathlib import Path
@@ -10,7 +9,6 @@ from data_ingestor.core.base import BaseParser
 from data_ingestor.core.config import Settings
 from data_ingestor.core.exceptions import ParserError, UnsupportedFormatError
 from data_ingestor.core.models import Document, DocumentFormat, ParserResult, ProcessingStatus
-from data_ingestor.pipeline.pdf_analyzer import PDFDocumentAnalyzer, PDFPreflightResult
 from data_ingestor.utils.format_detector import FormatDetector
 
 logger = logging.getLogger(__name__)
@@ -104,9 +102,6 @@ class DocumentRouter:
         self.parser_registry = ParserRegistry()
         self._deduplication_cache: set[str] = set()
 
-        # Initialize PDF analyzer for pre-flight analysis (Phase 1c)
-        self.pdf_analyzer = PDFDocumentAnalyzer(settings=self.settings)
-
     def create_document(
         self,
         source_path: str | Path | None = None,
@@ -157,7 +152,9 @@ class DocumentRouter:
         )
 
     def is_duplicate(self, document: Document) -> bool:
-        """Check if document has been processed before.
+        """Check if the same content has already been processed successfully.
+
+        This only looks: process_document remembers a file once it has been parsed.
 
         # #ASSUME: Data Integrity: Hash-based deduplication is sufficient
         # #VERIFY: May need content-based similarity for near-duplicates
@@ -168,34 +165,30 @@ class DocumentRouter:
         Returns:
             True if document is duplicate, False otherwise
         """
-        if not document.source_path:
-            return False
+        return self._content_hash(document) in self._deduplication_cache
 
-        # Calculate file hash
+    def _content_hash(self, document: Document) -> str | None:
+        """SHA-256 of the document's file, or None if there is no file to read."""
+        if not document.source_path:
+            return None
+
         path = Path(document.source_path)
         if not path.exists():
-            return False
+            return None
 
         try:
+            # Read in blocks: files up to the size limit must not be copied into memory
             with path.open("rb") as f:
-                file_hash = hashlib.sha256(f.read()).hexdigest()
-
-            if file_hash in self._deduplication_cache:
-                return True
-
-            self._deduplication_cache.add(file_hash)
-            return False
+                return hashlib.file_digest(f, "sha256").hexdigest()
         except Exception as e:
             logger.warning(f"Error checking for duplicate: {e}")
-            return False
+            return None
 
     def route_document(self, document: Document) -> ParserResult:
         """Route document to appropriate parser and process it.
 
         # #CRITICAL: Parser Failures: Must implement fallback chain for reliability
         # #VERIFY: Try all available parsers before failing
-
-        # Phase 1c: Perform PDF pre-flight analysis and upscaling if needed
 
         Args:
             document: Document to process
@@ -205,47 +198,8 @@ class DocumentRouter:
 
         Raises:
             UnsupportedFormatError: If no parsers available for format
-            ParserError: If all parsers fail
+            ParserError: If all parsers fail, or none of them extracted any text
         """
-        # Phase 1c: Perform pre-flight analysis for PDFs
-        preflight_result: PDFPreflightResult | None = None
-        original_source_path = document.source_path
-
-        if document.format == DocumentFormat.PDF and document.source_path:
-            try:
-                logger.info("Performing PDF pre-flight analysis (Phase 1c)")
-                preflight_result = self.pdf_analyzer.analyze(document.source_path)
-
-                # Use upscaled version if available and successful
-                if preflight_result.should_use_upscaled and preflight_result.upscaled_path:
-                    logger.info(
-                        f"Using upscaled PDF: {preflight_result.upscaled_path} "
-                        f"(upscaling took {preflight_result.upscaling_result.get('processing_time', 0):.2f}s)",
-                    )
-                    document.source_path = preflight_result.upscaled_path
-
-                    # Add upscaling metadata
-                    document.metadata["upscaling"] = {
-                        "performed": True,
-                        "original_path": original_source_path,
-                        "upscaled_path": preflight_result.upscaled_path,
-                        "resolution_analysis": preflight_result.resolution_analysis,
-                        "upscaling_result": preflight_result.upscaling_result,
-                    }
-                else:
-                    document.metadata["upscaling"] = {
-                        "performed": False,
-                        "resolution_analysis": preflight_result.resolution_analysis,
-                        "reason": "Resolution acceptable or upscaling failed",
-                    }
-
-            except Exception as e:
-                logger.warning(f"PDF pre-flight analysis failed: {e}, proceeding with original PDF")
-                document.metadata["upscaling"] = {
-                    "performed": False,
-                    "error": str(e),
-                }
-
         # Get parsers for this format
         parsers = self.parser_registry.get_parsers(document.format)
 
@@ -257,33 +211,49 @@ class DocumentRouter:
 
         # Try parsers in priority order
         errors: list[str] = []
+        textless = False  # a parser read the file and found nothing in it
+        rejections: dict[str, None] = {}  # why parsers of this format refused the file, without repeats
         for parser in parsers:
             try:
                 logger.info(f"Attempting to parse with {parser.name}")
 
                 # Validate document
                 if not parser.validate_document(document):
-                    logger.warning(f"Document validation failed for {parser.name}")
+                    reason = parser.validation_error(document) or "rejected the document"
+                    logger.warning(f"Skipping {parser.name}: {reason}")
+                    errors.append(f"{parser.name}: skipped, {reason}")
+                    # A parser that is not installed also lands here; that is not the file's fault
+                    if parser.supports_format(document.format):
+                        rejections[reason] = None
                     continue
 
                 # Parse document
                 result = parser.parse(document)
 
+                # #CRITICAL: Data Integrity: a scanned or blank PDF "parses" to nothing, and reporting that
+                # as completed would make the document vanish from the output
+                # #VERIFY: tests/test_router.py::TestNoExtractableText
+                if result.success and not result.elements:
+                    textless = True
+                    errors.append(f"{parser.name}: no text extracted")
+                    logger.warning(f"Parser {parser.name} extracted no text")
+                    continue
+
                 if result.success:
                     logger.info(f"Successfully parsed with {parser.name}")
-                    document.update_status(ProcessingStatus.COMPLETED)
+                    # A repaired file, or a page that gave nothing or needed its raw text, is not plainly complete
+                    signs = ("pdf_repaired", "pdf_read_errors", "pages_without_text", "pages_from_text_layer")
+                    incomplete = any(result.metadata.get(key) for key in signs)
+                    document.update_status(
+                        ProcessingStatus.REQUIRES_REVIEW if incomplete else ProcessingStatus.COMPLETED,
+                    )
                     document.parser_used = parser.name
                     document.processing_time = result.processing_time
                     document.elements = result.elements
-                    document.metadata.update(result.metadata)
-
-                    # Cleanup temporary upscaled file if it exists
-                    if preflight_result and preflight_result.upscaled_path:
-                        try:
-                            Path(preflight_result.upscaled_path).unlink(missing_ok=True)
-                            logger.debug(f"Cleaned up temporary upscaled file: {preflight_result.upscaled_path}")
-                        except Exception as cleanup_error:
-                            logger.warning(f"Failed to cleanup upscaled file: {cleanup_error}")
+                    # The caller's metadata wins: a PDF's own info fields are often blank or stale
+                    document.metadata = {**result.metadata, **document.metadata}
+                    if result.warnings:
+                        document.metadata["parser_warnings"] = list(result.warnings)
 
                     return result
 
@@ -297,13 +267,14 @@ class DocumentRouter:
         # All parsers failed
         document.update_status(ProcessingStatus.FAILED)
 
-        # Cleanup temporary upscaled file if parsing failed
-        if preflight_result and preflight_result.upscaled_path:
-            with contextlib.suppress(Exception):
-                Path(preflight_result.upscaled_path).unlink(missing_ok=True)
+        message = f"All parsers failed for document format {document.format.value}"
+        if rejections:
+            message = f"{message}: {'; '.join(rejections)}"
+        if textless:
+            message = "No extractable text in this file: it needs OCR (use the chunk command with docling-serve)"
 
         raise ParserError(
-            message=f"All parsers failed for document format {document.format.value}",
+            message=message,
             parser_name="all",
             document_path=document.source_path,
             details={"errors": errors},
@@ -336,7 +307,8 @@ class DocumentRouter:
         document = self.create_document(source_path=source_path, source_url=source_url, metadata=metadata)
 
         # Check for duplicates
-        if not skip_duplicate_check and self.is_duplicate(document):
+        file_hash = None if skip_duplicate_check else self._content_hash(document)
+        if file_hash in self._deduplication_cache:
             logger.info(f"Duplicate document detected: {document.source_path}")
             document.update_status(ProcessingStatus.COMPLETED)
             # Return empty result for duplicate
@@ -350,5 +322,11 @@ class DocumentRouter:
         # Route and process
         document.update_status(ProcessingStatus.PROCESSING)
         result = self.route_document(document)
+
+        # #CRITICAL: Data Integrity: remember a file only after it was parsed (route_document raises
+        # otherwise), or a retry of a failed document would come back as a completed, empty duplicate
+        # #VERIFY: tests/test_router.py::TestDuplicateMeansProcessed
+        if file_hash:
+            self._deduplication_cache.add(file_hash)
 
         return document, result

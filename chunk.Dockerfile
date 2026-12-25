@@ -57,13 +57,11 @@ RUN uv sync --frozen --no-default-groups --no-install-project \
 
 # The project itself is built into a wheel by its own build backend (hatchling,
 # our code only) and installed from that wheel with --no-build. The wheel
-# directory stays in this stage, which is discarded. Settings creates
-# storage_path (./data/processed) when it loads, and every CLI command loads
-# it, so pre-create it for a read-only root filesystem.
+# directory stays in this stage, which is discarded.
 COPY src ./src
 RUN uv build --wheel --out-dir /tmp/dist \
     && uv pip install --python /app/.venv/bin/python --no-build --no-deps /tmp/dist/*.whl \
-    && mkdir -p /app/data/processed /app/output
+    && mkdir -p /app/data /app/output
 
 # =============================================================================
 # Stage 2: runtime (distroless, no shell)

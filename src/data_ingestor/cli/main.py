@@ -22,7 +22,7 @@ from data_ingestor.benchmarking.fingerprint import HardwareFingerprint
 from data_ingestor.chunking import ByTitleChunker, TokenChunker
 from data_ingestor.core.config import Settings
 from data_ingestor.core.exceptions import ConversionError
-from data_ingestor.core.models import DocumentFormat
+from data_ingestor.core.models import DocumentFormat, ProcessingStatus
 from data_ingestor.export.exporter import DocumentExporter, OutputFormat
 from data_ingestor.parsers.pdf_parser import MarkerParser, PyMuPDF4LLMParser, PyMuPDFParser
 from data_ingestor.pipeline.router import DocumentRouter
@@ -148,9 +148,14 @@ def process(
             console.print(f"[bold red]Error:[/bold red] {result.error_message}")
             sys.exit(1)
 
-        console.print(f"[bold green]✓[/bold green] Parsed with {result.parser_name}")
+        if document.status is ProcessingStatus.REQUIRES_REVIEW:
+            console.print(f"[bold yellow]![/bold yellow] Parsed with {result.parser_name}, but needs review")
+        else:
+            console.print(f"[bold green]✓[/bold green] Parsed with {result.parser_name}")
         console.print(f"[dim]Processing time: {result.processing_time:.2f}s[/dim]")
         console.print(f"[dim]Elements extracted: {len(document.elements)}[/dim]")
+        for warning in result.warnings:
+            console.print(f"[yellow]Warning:[/yellow] {escape(warning)}")
 
         # Chunk document
         if document.elements:
