@@ -391,6 +391,8 @@ class _FileJob:
 
 def _chunk_one_file(settings: Settings, console: Console, output_dir: Path, job: _FileJob) -> None:
     """Chunk one local file with the labels given on the command line."""
+    from pydantic import ValidationError
+
     from data_ingestor.core.exceptions import ChunkingError
     from data_ingestor.export import ChunkDirectoryBusyError, chunk_directory_lock, is_tax_return, write_chunk_set
     from data_ingestor.pipeline.chunk_job import build_document_chunk_set, file_sha256
@@ -422,7 +424,10 @@ def _chunk_one_file(settings: Settings, console: Console, output_dir: Path, job:
         with chunk_directory_lock(output_dir):
             target = write_chunk_set(chunk_set, output_dir, file_mode=int(settings.chunks_file_mode, 8))
     except (ConversionError, ChunkingError, ChunkDirectoryBusyError, OSError, ValueError) as exc:
-        console.print(f"[bold red]Error:[/bold red] {exc}")
+        # pydantic's ValidationError is a ValueError whose text repeats the rejected input
+        reason = failure_reason(exc) if isinstance(exc, ValidationError) else str(exc)
+        # escaped: a path with square brackets would be read as markup, and can fail to print
+        console.print(f"[bold red]Error:[/bold red] {escape(reason)}")
         sys.exit(1)
     except Exception as exc:
         # A converter or chunker library error can quote document text, so only its type is shown.
@@ -445,9 +450,20 @@ def _chunk_from_llc_manager(
     from data_ingestor.sources import DocumentsApiClient
 
     try:
-        with DocumentsApiClient.from_settings(settings) as client:
+        client = DocumentsApiClient.from_settings(settings)
+    except ConfigurationError as exc:
+        console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}", soft_wrap=True)
+        sys.exit(1)
+    except OSError as exc:
+        # the TLS trust store (SSL_CERT_FILE and the like) is read here
+        reason = escape(failure_reason(exc))
+        console.print(f"[bold red]Error:[/bold red] cannot set up the documents API client: {reason}", soft_wrap=True)
+        sys.exit(1)
+
+    try:
+        with client:
             report = sync_documents(client, settings, output_dir, updated_since=updated_since)
-    except (ConfigurationError, DocumentSourceError, ChunkDirectoryBusyError) as exc:
+    except (DocumentSourceError, ChunkDirectoryBusyError) as exc:
         console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}", soft_wrap=True)
         sys.exit(1)
     except OSError as exc:

@@ -1418,6 +1418,28 @@ def test_an_unusable_chunk_directory_fails_the_run_without_a_traceback(
     assert pipeline.converted == []
 
 
+def test_a_client_that_cannot_be_set_up_is_not_blamed_on_the_chunk_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    use_api(monkeypatch, FakeDocumentsApi([make_document(updated_at=T0)]))
+
+    def missing_trust_store(**_kwargs: object) -> httpx.BaseTransport:
+        # what a wrong SSL_CERT_FILE does while the client is being built
+        raise FileNotFoundError(2, "No such file or directory")
+
+    monkeypatch.setattr(httpx, "HTTPTransport", missing_trust_store)
+
+    result = run(tmp_path / "out")
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
+    assert "cannot set up the documents API client" in result.output
+    assert "chunk directory" not in result.output
+
+
 # --- configuration, options and API errors ---------------------------------------------
 
 

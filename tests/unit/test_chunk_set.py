@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 import tiktoken
 from click.testing import CliRunner
+from pydantic import TypeAdapter, ValidationError
 
 from data_ingestor.chunking import HybridDocumentChunker
 from data_ingestor.cli.main import cli
@@ -448,6 +449,22 @@ def test_cli_chunk_reports_an_unexpected_error_by_type_only(tmp_path: Path, monk
     assert result.exit_code == 1
     assert isinstance(result.exception, SystemExit), repr(result.exception)
     assert "unexpected IndexError" in result.output
+    assert "ZEBRA" not in result.output
+    assert not out.exists()
+
+
+def test_cli_chunk_does_not_show_the_input_a_validation_error_quotes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # pydantic's error is a ValueError, and its text repeats the rejected value
+    with pytest.raises(ValidationError) as raised:
+        TypeAdapter(int).validate_python("see [1] ZEBRA-PRIVATE-SENTENCE")
+    _patch_pipeline(monkeypatch, _fake_client(error=raised.value))
+    out = tmp_path / "out"
+    result = CliRunner().invoke(cli, _chunk_args(_source(tmp_path), "--output-dir", str(out)))
+    assert result.exit_code == 1
+    assert "unexpected ValidationError" in result.output
     assert "ZEBRA" not in result.output
     assert not out.exists()
 
@@ -1053,3 +1070,16 @@ def test_cli_chunk_refuses_a_directory_another_run_is_using(tmp_path: Path, monk
     assert result.exit_code == 1
     assert "another chunk run" in result.output
     assert list(out.glob("*.json")) == []
+
+
+def test_cli_chunk_shows_a_directory_name_that_looks_like_markup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_pipeline(monkeypatch)
+    out = tmp_path / "chunks[/x]"
+    with chunk_directory_lock(out):
+        result = CliRunner().invoke(cli, _chunk_args(_source(tmp_path), "--output-dir", str(out)))
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
+    assert "another chunk run" in result.output
