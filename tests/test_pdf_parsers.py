@@ -261,6 +261,27 @@ class TestPyMuPDF4LLMParser:
             assert parser.health_check() is False
 
 
+class TestPyMuPDF4LLMHealthCheck:
+    """A health check must not change how the next parser reads text."""
+
+    @pytest.mark.parametrize("skipped_before", [False, True])
+    def test_quad_correction_setting_is_left_as_it_was(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        skipped_before: bool,
+    ) -> None:
+        # pymupdf4llm sets this while it is imported, so the import has to run again here
+        for name in [m for m in sys.modules if m.split(".")[0] == "pymupdf4llm"]:
+            monkeypatch.delitem(sys.modules, name)
+        original = fitz.TOOLS.unset_quad_corrections()
+        fitz.TOOLS.unset_quad_corrections(skipped_before)
+        try:
+            assert PyMuPDF4LLMParser().health_check()
+            assert bool(fitz.TOOLS.unset_quad_corrections()) is skipped_before
+        finally:
+            fitz.TOOLS.unset_quad_corrections(original)
+
+
 class TestMarkerParser:
     """Tests for MarkerParser."""
 

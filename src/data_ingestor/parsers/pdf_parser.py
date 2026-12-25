@@ -643,6 +643,9 @@ class PyMuPDF4LLMParser(BaseParser):
         Returns:
             True if operational
         """
+        # The import turns a MuPDF correction off for the whole process (see parse), so a check must
+        # not leave it off for the parser that runs next
+        skipped = fitz.TOOLS.unset_quad_corrections()
         try:
             import pymupdf4llm
 
@@ -654,6 +657,8 @@ class PyMuPDF4LLMParser(BaseParser):
         except Exception as e:
             logger.error(f"PyMuPDF4LLM health check failed: {e}")
             return False
+        finally:
+            fitz.TOOLS.unset_quad_corrections(skipped)
 
 
 class MarkerParser(BaseParser):
