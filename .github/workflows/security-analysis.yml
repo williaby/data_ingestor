@@ -172,13 +172,14 @@ jobs:
       - name: Bandit Security Analysis
         run: |
           echo "🔒 Running Bandit security analysis for document processing system..."
+          # The step above synced .venv, so the tool is called directly and nothing is installed here.
           # Full report, including low severity findings, for the artifact
-          uv run --frozen bandit -r src \
+          .venv/bin/bandit -r src \
             -f json -o bandit-report.json \
             -c pyproject.toml || true
 
           # Fails the job on a finding of medium or higher severity and confidence
-          uv run --frozen bandit -r src -c pyproject.toml -ll -ii
+          .venv/bin/bandit -r src -c pyproject.toml -ll -ii
 
       # Note: Semgrep scanning provided by Semgrep Cloud Platform GitHub App
       # This eliminates duplicate scanning and provides better UI/tracking
