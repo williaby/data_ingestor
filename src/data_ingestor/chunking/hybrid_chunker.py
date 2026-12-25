@@ -196,16 +196,20 @@ class _ChunkSerializerProvider(ChunkingSerializerProvider):
         )
 
 
-def _split_table_text(text: str) -> tuple[list[str], str, str, list[str]]:
-    """Split serialized table text into the lines before the header, the header, separator and the rest.
+def _split_table_text(text: str) -> tuple[list[str], str, str, list[str], list[str]]:
+    """Split serialized table text: lines before the header, header, separator, data rows, lines after them.
 
     Without a header and separator row, every line counts as coming before the header.
     """
     lines = text.split("\n")
     for index in range(1, len(lines)):
         if MARKDOWN_SEPARATOR_ROW_RE.match(lines[index]) and lines[index - 1].startswith("|"):
-            return lines[: index - 1], lines[index - 1], lines[index], lines[index + 1 :]
-    return lines, "", "", []
+            # The rows are unbroken; footnotes follow a blank line and may themselves start with "|"
+            end = index + 1
+            while end < len(lines) and lines[end].startswith("|"):
+                end += 1
+            return lines[: index - 1], lines[index - 1], lines[index], lines[index + 1 : end], lines[end:]
+    return lines, "", "", [], []
 
 
 def _cells(row: str) -> list[str]:
@@ -213,23 +217,21 @@ def _cells(row: str) -> list[str]:
     return [cell.strip() for cell in row[1:-1].split("|")]
 
 
-def _labelled_cells(before: list[str], header: str, after: list[str]) -> list[tuple[str, str]]:
+def _labelled_cells(before: list[str], header: str, data: list[str], after: list[str]) -> list[tuple[str, str]]:
     """Rewrite table rows as (label prefix, value) lines, one per cell; other lines keep no prefix."""
     names = _cells(header) if header else []
-    rows = [_cells(line) if line.startswith("|") else None for line in after]
-    named = {column for cells in rows if cells for column, value in enumerate(cells) if value}
+    rows = [_cells(line) for line in data]
+    named = {column for cells in rows for column, value in enumerate(cells) if value}
     lines = [("", line) for line in before]
     # A column with no value under it must not take its header text with it
     lines += [("", name) for column, name in enumerate(names) if column not in named]
-    for line, cells in zip(after, rows, strict=True):
-        if cells is None:
-            lines.append(("", line))
-            continue
+    for cells in rows:
         for column, value in enumerate(cells):
             if not value:
                 continue
             labels = ", ".join(part for part in (cells[0] if column else "", names[column]) if part)
             lines.append((f"{labels} = " if labels else "", value))
+    lines += [("", line) for line in after]
     return [(prefix, value) for prefix, value in lines if value.strip()]
 
 
@@ -294,17 +296,16 @@ class _LosslessChunker(HybridChunker):
         if len(items) != 1 or not isinstance(items[0], TableItem):
             return super().segment(doc_chunk, available_length, doc_serializer)
 
-        before, header, separator, after = _split_table_text(doc_chunk.text)
+        before, header, separator, rows, after = _split_table_text(doc_chunk.text)
         # What docling-core repeats on every part: caption, header row and separator row
         prefix = "\n".join([*before, header, separator, ""])
         # With no data row, docling-core cuts the header row itself apart and repeats separator rows
-        has_rows = any(row.startswith("|") for row in after)
-        fits = has_rows and all(self.tokenizer.count_tokens(prefix + row) <= available_length for row in after)
+        fits = bool(rows) and all(self.tokenizer.count_tokens(prefix + row) <= available_length for row in rows)
         if not header or fits:
             return super().segment(doc_chunk, available_length, doc_serializer)
 
         pieces: list[str] = []
-        for labels, value in _labelled_cells(before, header, after):
+        for labels, value in _labelled_cells(before, header, rows, after):
             line = f"{labels}{value}"
             if self.tokenizer.count_tokens(line + "\n") <= available_length:
                 pieces.append(line)
@@ -404,8 +405,12 @@ def _repair_table_headers(doc: DoclingDocument) -> None:
             for cell in cells:
                 cell.column_header = cell.start_row_offset_idx == 0
         elif first:
+            # Below title rows the first marked row holds the column names, and joins whole: with only
+            # some cells marked docling-core would read it as data. Below any fuller row it may be data.
+            titles_above = all(len({c.text for c in row if c.text.strip()}) <= 1 for row in table.data.grid[:first])
+            upto = first if titles_above else first - 1
             for cell in cells:
-                cell.column_header = cell.column_header or cell.start_row_offset_idx < first
+                cell.column_header = cell.column_header or cell.start_row_offset_idx <= upto
 
 
 def _use_plain_line_breaks(doc: DoclingDocument) -> None:
@@ -452,9 +457,12 @@ def _heading_level(item: object) -> int | None:
     return item.level if isinstance(item, SectionHeaderItem) else None
 
 
-def _is_blank_heading(item: object) -> bool:
+def _is_blank_heading(item: object, doc: DoclingDocument) -> bool:
     """A title or section header with no text of its own and no rich content under it."""
-    return isinstance(item, TitleItem | SectionHeaderItem) and not item.text.strip() and not item.children
+    if not isinstance(item, TitleItem | SectionHeaderItem) or item.text.strip():
+        return False
+    children = (child.resolve(doc) for child in item.children)
+    return all(isinstance(child, TextItem) and not child.text.strip() for child in children)
 
 
 # #CRITICAL: Citation Integrity: Every chunk must carry a page; a chunk without one is an error
@@ -647,7 +655,7 @@ class HybridDocumentChunker:
         # A blank heading adds no text, so it must not stand in for the one above it.
         # Chunk items lose their class (and so their level) on the way through docling-core: resolve them.
         resolved = (item.get_ref().resolve(docling_doc) for item in dl_chunk.meta.doc_items)
-        items = [item for item in resolved if not _is_blank_heading(item)]
+        items = [item for item in resolved if not _is_blank_heading(item, docling_doc)]
         deepest = max((level for item in items if (level := _heading_level(item)) is not None), default=None)
         pages = sorted({p.page_no for item in items if _heading_level(item) in (None, deepest) for p in item.prov})
         if not pages:

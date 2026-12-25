@@ -179,6 +179,7 @@ def build_table_docling_json(
     rows: list[list[str]],
     caption: str | None = None,
     header_rows: tuple[int, ...] = (0,),
+    footnote: str | None = None,
 ) -> dict[str, Any]:
     """One page: a heading above a table with the given cells; ``header_rows`` are marked as column header."""
     doc = DoclingDocument(name="table")
@@ -200,6 +201,8 @@ def build_table_docling_json(
     table = doc.add_table(data=data, parent=heading, prov=_prov(1))
     if caption:
         table.captions.append(doc.add_text(label=DocItemLabel.CAPTION, text=caption, parent=table).get_ref())
+    if footnote:
+        table.footnotes.append(doc.add_text(label=DocItemLabel.FOOTNOTE, text=footnote, parent=table).get_ref())
     return doc.export_to_dict()
 
 

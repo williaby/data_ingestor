@@ -1,5 +1,7 @@
 """Convert one file with docling-serve and chunk it into a chunk set."""
 
+from __future__ import annotations
+
 import hashlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -39,7 +41,7 @@ def build_document_chunk_set(
     document_id: str,
     document_fields: dict[str, Any],
     trace_id: str | None = None,
-    chunker: "HybridDocumentChunker | None" = None,
+    chunker: HybridDocumentChunker | None = None,
 ) -> dict[str, Any]:
     """Convert a file with docling-serve, chunk it, and build its chunk set (nothing is written).
 

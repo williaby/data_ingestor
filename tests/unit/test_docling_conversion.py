@@ -1,5 +1,6 @@
 """Tests for the docling-serve client and the Docling JSON mapper."""
 
+import gzip
 import logging
 import traceback
 from pathlib import Path
@@ -122,6 +123,48 @@ def test_convert_posts_multipart_and_returns_json(pdf_file: Path) -> None:
     assert result.status == "success"
     assert result.filename == "sample.pdf"
     assert result.docling_json["name"] == "synthetic-sample"
+
+
+def test_reply_that_trickles_past_the_deadline_is_given_up(pdf_file: Path, clock: _Clock) -> None:
+    """A network timeout restarts with every piece that arrives, so it cannot bound the whole reply."""
+    body = _document_response().content
+
+    class Trickle(httpx.SyncByteStream):
+        def __iter__(self):
+            for start in range(0, len(body), len(body) // 5 + 1):
+                clock.now += 100.0
+                yield body[start : start + len(body) // 5 + 1]
+
+    transport = _served(httpx.Response(200, stream=Trickle()))
+
+    with pytest.raises(ConversionError, match="did not finish converting"):
+        _client(transport).convert(pdf_file)
+
+
+def test_upload_that_drains_past_the_deadline_is_given_up(pdf_file: Path, clock: _Clock) -> None:
+    class SlowDrain(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            assert int(request.headers["content-length"]) > 0  # the file is still sized, not sent chunked
+            for _ in request.stream:
+                clock.now += 100.0
+            return httpx.Response(200, json={"task_id": "task-1", "task_status": "pending"})
+
+    client = DoclingServeClient(base_url="http://docling.test", transport=SlowDrain())
+
+    with pytest.raises(ConversionError, match=r"request failed.*TimeoutError"):
+        client.convert(pdf_file)
+
+
+def test_compressed_result_is_read(pdf_file: Path) -> None:
+    compressed = gzip.compress(_document_response().content)
+
+    class Compressed(httpx.SyncByteStream):
+        def __iter__(self):
+            yield compressed
+
+    result = httpx.Response(200, headers={"content-encoding": "gzip"}, stream=Compressed())
+
+    assert _client(_served(result)).convert(pdf_file).status == "success"
 
 
 def test_slow_conversion_is_polled_at_a_pace_and_uploaded_once(pdf_file: Path, clock: _Clock) -> None:

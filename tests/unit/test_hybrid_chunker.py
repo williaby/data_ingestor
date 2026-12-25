@@ -369,6 +369,47 @@ def test_split_table_repeats_column_names_when_row_0_is_not_marked(header_row: i
     assert all(header in chunk.split("\n") for chunk in chunks)
 
 
+def test_title_rows_and_a_partly_marked_header_row_are_repeated_whole() -> None:
+    """The model can flag one cell of the header row only; the other column names must not be dropped."""
+    rows = [["Wage statement", "", ""], ["Payer", "Box", "Amount"]]
+    rows += [[f"bank{i}", f"box{i}", f"amount{i}"] for i in range(12)]
+    tree = build_table_docling_json(rows, header_rows=())
+    for cell in tree["tables"][0]["data"]["table_cells"]:
+        cell["column_header"] = (cell["start_row_offset_idx"], cell["start_col_offset_idx"]) == (1, 1)
+
+    chunks = HybridDocumentChunker(WordTokenizer(max_tokens=32)).chunk_document(_document(tree))
+
+    assert len(chunks) > 1
+    assert all("| Wage statement - Payer | Box | Amount |" in chunk.content.split("\n") for chunk in chunks)
+
+
+def test_stray_header_mark_in_a_data_row_does_not_repeat_that_row() -> None:
+    rows = [["Payer", "Box", "Amount"]] + [[f"bank{i}", f"box{i}", f"amount{i}"] for i in range(12)]
+    tree = build_table_docling_json(rows, header_rows=())
+    for cell in tree["tables"][0]["data"]["table_cells"]:
+        cell["column_header"] = (cell["start_row_offset_idx"], cell["start_col_offset_idx"]) == (1, 1)
+
+    chunks = HybridDocumentChunker(WordTokenizer(max_tokens=32)).chunk_document(_document(tree))
+
+    assert len(chunks) > 1
+    assert sum("bank0" in chunk.content for chunk in chunks) == 1
+
+
+@pytest.mark.parametrize(
+    "note",
+    ["| Account total 55", "| note | detail | extra |", "| note | detail |"],
+    ids=["no-closing-pipe", "more-columns", "same-columns"],
+)
+def test_footnote_that_starts_with_a_pipe_is_not_read_as_a_table_row(note: str) -> None:
+    # A row wider than the cap makes the table be rewritten cell by cell
+    rows = [["Payer", "Amount"], ["Bank " + "very long name " * 12, "100"]]
+    tree = build_table_docling_json(rows, footnote=note)
+
+    chunks = HybridDocumentChunker(WordTokenizer(max_tokens=24)).chunk_document(_document(tree))
+
+    assert note in [line for chunk in chunks for line in chunk.content.split("\n")]
+
+
 @pytest.mark.parametrize("line_break", ["\r", "\r\n", "\x0c", "\u2028"], ids=["cr", "crlf", "form-feed", "u2028"])
 def test_line_break_characters_in_a_cell_do_not_split_its_row(line_break: str) -> None:
     descriptions = [(" ".join([f"a{i}"] * (i % 5 + 1)), " ".join([f"b{i}"] * (i % 3 + 1))) for i in range(20)]
@@ -591,6 +632,19 @@ def test_blank_heading_does_not_move_the_page_of_the_heading_above_it() -> None:
         ("Cover letter", 1, 1, ["Cover letter", ""]),
         ("Cover letter\nNext\nbody", 3, 3, ["Cover letter", "Next"]),
     ]
+
+
+def test_heading_holding_only_an_empty_text_counts_as_blank() -> None:
+    doc = blank_docling(pages=3)
+    doc.add_title("Cover letter", prov=page_prov(1))
+    empty = doc.add_heading("", prov=page_prov(2))
+    doc.add_text(label="text", text="", parent=empty, prov=page_prov(2))
+    doc.add_heading("Next", prov=page_prov(3))
+    doc.add_text(label="text", text="body", prov=page_prov(3))
+
+    text, first_page, last_page, _ = _cited(doc)[0]
+
+    assert (text, first_page, last_page) == ("Cover letter", 1, 1)
 
 
 def test_heading_without_body_that_outlasts_the_cap_is_split_not_dropped() -> None:
