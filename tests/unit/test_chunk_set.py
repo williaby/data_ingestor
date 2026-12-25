@@ -5,6 +5,7 @@ import json
 import logging
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -1035,8 +1036,16 @@ def test_a_killed_run_leaves_no_stale_lock(tmp_path: Path) -> None:
                 pass
         finally:
             child.kill()
-    with chunk_directory_lock(tmp_path):
-        pass
+    # On Windows a venv's python is a launcher: killing it ends the interpreter that holds the lock
+    # a moment later, so the lock is not necessarily free the instant the kill returns.
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            with chunk_directory_lock(tmp_path):
+                return
+        except ChunkDirectoryBusyError:
+            assert time.monotonic() < deadline, "the lock outlived its holder"
+            time.sleep(0.05)
 
 
 @pytest.mark.parametrize("held", [False, True])
