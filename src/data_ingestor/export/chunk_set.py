@@ -26,6 +26,7 @@ import tiktoken
 
 from data_ingestor.core.exceptions import ChunkingError, DataIngestorError
 from data_ingestor.core.models import Chunk
+from data_ingestor.export.contract import validate_chunk_set
 
 logger = logging.getLogger(__name__)
 
@@ -328,7 +329,8 @@ def build_chunk_set(
         ChunkingError: If an ID is not a UUID, ``entity_id`` or ``sha256`` is
             missing or empty, ``is_confidential`` is not a boolean, a chunk has
             no valid page range, the document is a tax return without consent
-            on file, or the tiktoken encoding cannot be loaded
+            on file, the tiktoken encoding cannot be loaded, or the result
+            breaks the chunk contract (for example an unknown strategy name)
     """
     document_id = _require_uuid(document_id, "document_id")
     trace_id = _resolve_trace_id(document_id, trace_id)
@@ -358,7 +360,11 @@ def build_chunk_set(
         entry.update(values)
         entries.append(entry)
 
-    return _set_header(document_id, trace_id, chunk_strategy, values, entries)
+    chunk_set = _set_header(document_id, trace_id, chunk_strategy, values, entries)
+    # Checked here, where every set with text is made, and not in the writer: a withdrawal
+    # carries no text and must be written even when an old stored set had odd values.
+    validate_chunk_set(chunk_set)
+    return chunk_set
 
 
 def build_withdrawn_chunk_set(

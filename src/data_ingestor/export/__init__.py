@@ -14,6 +14,7 @@ from data_ingestor.export.chunk_set import (
     withdraw_stored_chunk_set,
     write_chunk_set,
 )
+from data_ingestor.export.contract import validate_chunk_set
 from data_ingestor.export.exporter import DocumentExporter, OutputFormat
 
 __all__ = [
@@ -29,6 +30,7 @@ __all__ = [
     "reconcile_consent",
     "stored_consent",
     "stored_tax_return_ids",
+    "validate_chunk_set",
     "withdraw_stored_chunk_set",
     "write_chunk_set",
 ]
