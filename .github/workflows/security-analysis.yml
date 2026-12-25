@@ -122,6 +122,8 @@ jobs:
   dependency-security:
     name: Dependency Security Review
     runs-on: ubuntu-latest
+    # Dependency review compares two commits, so it only has something to do on a pull request
+    if: github.event_name == 'pull_request'
     steps:
       - name: Harden the runner (Audit outbound calls)
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -170,12 +172,13 @@ jobs:
       - name: Bandit Security Analysis
         run: |
           echo "🔒 Running Bandit security analysis for document processing system..."
+          # Full report, including low severity findings, for the artifact
           uv run --frozen bandit -r src \
             -f json -o bandit-report.json \
             -c pyproject.toml || true
 
-          # Also generate human-readable output
-          uv run --frozen bandit -r src -c pyproject.toml || true
+          # Fails the job on a finding of medium or higher severity and confidence
+          uv run --frozen bandit -r src -c pyproject.toml -ll -ii
 
       # Note: Semgrep scanning provided by Semgrep Cloud Platform GitHub App
       # This eliminates duplicate scanning and provides better UI/tracking
@@ -286,9 +289,15 @@ jobs:
           echo "Security Scanning: ${{ needs.security-scanning.result }}"
           echo "Document Processing Security: ${{ needs.document-processing-security.result }}"
 
-          # Allow security-scanning to have findings (continue-on-error jobs)
+          dependency_result="${{ needs.dependency-security.result }}"
+          # Skipped is expected, and only accepted, when there is no pull request to compare
+          if [[ "${{ github.event_name }}" != "pull_request" && "$dependency_result" == "skipped" ]]; then
+            dependency_result="success"
+          fi
+
           if [[ "${{ needs.codeql-analysis.result }}" == "success" && \
-                "${{ needs.dependency-security.result }}" == "success" && \
+                "$dependency_result" == "success" && \
+                "${{ needs.security-scanning.result }}" == "success" && \
                 "${{ needs.document-processing-security.result }}" == "success" ]]; then
             echo "✅ Security gate passed - document processing system meets security standards"
             echo "📄 File processing security validated"

@@ -145,6 +145,9 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12"]
       fail-fast: false
+    env:
+      # The restored .venv was built with 3.11. Without this, uv keeps it and the 3.12 leg tests 3.11.
+      UV_PYTHON: ${{ matrix.python-version }}
 
     steps:
       - name: Harden the runner (Audit outbound calls)
@@ -177,6 +180,10 @@ jobs:
       - name: Install dependencies
         run: |
           uv sync --frozen
+
+      - name: Confirm the interpreter under test
+        run: |
+          uv run --frozen python -c "import sys; found = '%d.%d' % sys.version_info[:2]; print(found); sys.exit(found != '${{ matrix.python-version }}')"
 
       - name: Install system dependencies for document processing
         run: |
