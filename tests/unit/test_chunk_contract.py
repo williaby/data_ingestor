@@ -104,8 +104,9 @@ def test_a_fully_scored_set_and_an_audio_set_pass() -> None:
 
 
 def test_the_letter_case_of_a_uuid_does_not_matter() -> None:
-    chunk_set = _valid()
-    chunk_set["chunks"][0]["document_id"] = DOC_ID.upper()
+    # DOC_ID is all digits, so this needs an ID with letters to spell two ways
+    chunk_set = build_chunk_set(CASED_ID, [_chunk(DOC_TEXT, 1)], "hybrid", document_fields=DOC_FIELDS)
+    chunk_set["chunks"][0]["document_id"] = CASED_ID.upper()
     chunk_set["trace_id"] = chunk_set["trace_id"].upper()
     validate_chunk_set(chunk_set)
 
