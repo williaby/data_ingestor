@@ -41,7 +41,10 @@ dependencies = [
     # Install with: uv sync --extra advanced-pdf
     # Image processing for PDF resolution enhancement
     "opencv-python-headless>=4.10.0,<5.0.0",
-    "pillow>=13.0.0,<14.0.0",
+    # Locked at 10.4.0 for now: every release has GHSA-rr9w-vmjp-9cg9 (moderate, no fix yet), and the
+    # dependency review gate rejects any change to a package with an open advisory. The range already
+    # allows 13.0.0, which fixes all the others.
+    "pillow>=10.4.0,<14.0.0",
     # Language detection
     # Pinned below 2.2: 2.2.0 dropped Python 3.11 support
     "lingua-language-detector>=2.1.1,<2.2.0",
@@ -54,7 +57,7 @@ dependencies = [
     # Note: the full docling package is not a dependency. Conversion goes through a docling-serve
     # service (see conversion/); docling-core below supplies the document model and chunker.
     # Structure-aware chunking (HybridChunker). Releases before 2.99.0 mishandle headings longer than
-    # the token budget; 2.104.0 is the first that accepts the patched pillow 13.
+    # the token budget; 2.104.0 is the first that accepts pillow 13, which fixes most of its advisories.
     # Its [chunking] extra supplies transformers (AutoTokenizer in chunking/hybrid_chunker.py).
     # transformers is deliberately not declared here; uv.lock sets the resolved version.
     "docling-core[chunking]>=2.104.0,<3",
