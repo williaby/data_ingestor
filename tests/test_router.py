@@ -778,6 +778,29 @@ class TestCallerMetadataAndSkipReasons:
             assert "pages_without_text" not in routed.metadata
             assert "parser_warnings" not in routed.metadata
 
+    def test_a_parsed_value_edited_in_place_is_the_callers(self, tmp_path: Path) -> None:
+        """A list or dict the caller changes in place is no longer what the parser wrote."""
+
+        class WithLanguages(PyMuPDFParser):
+            def parse(self, document: Document) -> ParserResult:
+                result = super().parse(document)
+                result.metadata["languages"] = ["en"]
+                return result
+
+        pdf_path = tmp_path / "scan.pdf"
+        with fitz.open() as pdf:
+            pdf.new_page().insert_text((72, 100), "Made-up wages")
+            pdf.save(pdf_path)
+        router = DocumentRouter()
+        router.parser_registry.register(WithLanguages(), [DocumentFormat.PDF])
+        document = router.create_document(source_path=pdf_path)
+        router.route_document(document)
+        document.metadata["languages"].append("fr")
+
+        router.route_document(document)
+
+        assert document.metadata["languages"] == ["en", "fr"]
+
     def test_size_limit_is_named_in_the_error(self, mock_parser_class, temp_test_file: Path) -> None:
         """A file over the limit fails with the size and the limit, not an empty list of errors."""
         router = DocumentRouter()

@@ -1442,8 +1442,9 @@ class TestPyMuPDF4LLMKeepsTextLayer:
             (["12,500"], ["Adjusted gross income 12,500"], "2,500"),  # inside an amount printed twice
             (["Not", "applicable"], ["Not filed", "State rules applicable"], "Not applicable"),
             (["Amended return"], [], "Amended return"),  # the same text as the merged cell
+            (["Interest | Tips"], [], "Interest | Tips"),  # the markdown splits it into two cells
         ],
-        ids=["amount-printed-twice", "wrapped-cell-words-elsewhere", "equal-to-the-cell"],
+        ids=["amount-printed-twice", "wrapped-cell-words-elsewhere", "equal-to-the-cell", "a-bar-in-the-cell"],
     )
     def test_a_copy_of_a_merged_cell_does_not_stand_in_for_a_left_out_line(
         self,
@@ -1478,6 +1479,107 @@ class TestPyMuPDF4LLMKeepsTextLayer:
         added = [" ".join(e.content.split()) for e in result.elements if e.metadata.extra.get("from_text_layer")]
         assert added == [lost]
         assert result.metadata["pages_from_text_layer"] == [1]
+
+    @staticmethod
+    def _ruled_table(
+        page: fitz.Page,
+        cells: dict[tuple[int, int], str],
+        joined: tuple[int, int, int, int],
+        *,
+        width: int = 110,
+    ) -> None:
+        """A table of 40 point rows whose one merged cell runs from ``joined[:2]`` to ``joined[2:]``."""
+        first_row, first_column, last_row, last_column = joined
+        rows = 1 + max(row for row, _ in cells)
+        columns = 1 + max(last_column, *(column for _, column in cells))
+        for row in range(rows):
+            for column in range(columns):
+                merged = first_row <= row <= last_row and first_column <= column <= last_column
+                if merged and (row, column) != (first_row, first_column):
+                    continue
+                below, beside = (last_row, last_column) if merged else (row, column)
+                corner = fitz.Point(72 + column * width, 100 + row * 40)
+                opposite = fitz.Point(72 + (beside + 1) * width, 100 + (below + 1) * 40)
+                page.draw_rect(fitz.Rect(corner, opposite), width=0.7)
+        for (row, column), text in cells.items():
+            page.insert_text((72 + column * width + 3, 100 + row * 40 + 12), text, fontsize=9)
+
+    @pytest.mark.parametrize("rise", [0.0, 4.0], ids=["level", "raised-mark"])
+    @pytest.mark.parametrize("lost", [None, "Employer(a)"], ids=["nothing-lost", "same-text-outside"])
+    def test_a_heading_merged_over_two_rows(self, rise: float, lost: str | None, tmp_path: Path) -> None:
+        """It is printed as the column's name and again as the fill, whose letters can come out in another order."""
+        pdf_path = tmp_path / "wages.pdf"
+        cells = {(0, 1): "Wages", (0, 2): "Tips", (1, 1): "Box", (1, 2): "Box", (2, 0): "Alpha", (2, 1): "100"}
+        with fitz.open() as pdf:
+            page = pdf.new_page()
+            self._ruled_table(page, cells, joined=(0, 0, 1, 0))
+            page.insert_text((75, 130), "Employer", fontsize=10)
+            page.insert_text((76 + fitz.get_text_length("Employer", fontsize=10), 130 - rise), "(a)", fontsize=10)
+            if lost:
+                page.insert_text((40, 500), lost, rotate=90)
+            pdf.save(pdf_path)
+
+        result = PyMuPDF4LLMParser().parse(Document(source_path=str(pdf_path), format=DocumentFormat.PDF))
+
+        assert any(e.element_type == ElementType.TABLE for e in result.elements)
+        # A lost line is added. The heading, which is printed with the mark first, may be added with it
+        added = {e.content for e in result.elements if e.metadata.extra.get("from_text_layer")}
+        assert added == ({lost} if lost else set())
+
+    def test_a_label_in_a_table_that_is_in_no_cell_is_kept(self, tmp_path: Path) -> None:
+        """A totals row ruled only under its amounts leaves the label inside the table's outline."""
+        pdf_path = tmp_path / "fees.pdf"
+        with fitz.open() as pdf:
+            page = pdf.new_page()
+            for y in (100, 130, 160):
+                page.draw_line((72, y), (460, y))
+            page.draw_line((200, 190), (460, 190))
+            for x in (72, 200, 330, 460):
+                page.draw_line((x, 100), (x, 160 if x == 72 else 190))
+            rows = [("Fee", "2024", "2025"), ("Total advisory fees", "1,100.00", "1,250.00")]
+            rows.append(("", "1,400.00", "1,610.00"))
+            for n, row in enumerate(rows):
+                for x, text in zip((75, 203, 333), row, strict=True):
+                    page.insert_text((x, 118 + 30 * n), text, fontsize=9)
+            page.insert_text((75, 178), "Total", fontsize=9)
+            pdf.save(pdf_path)
+
+        result = PyMuPDF4LLMParser().parse(Document(source_path=str(pdf_path), format=DocumentFormat.PDF))
+
+        assert any(e.element_type == ElementType.TABLE for e in result.elements)
+        assert "Total" in [e.content for e in result.elements if e.metadata.extra.get("from_text_layer")]
+
+    def test_a_cell_holding_a_bar_adds_nothing(self, tmp_path: Path) -> None:
+        """The markdown splits the cell at its bar, and a later cell shares what follows the bar."""
+        pdf_path = tmp_path / "status.pdf"
+        cells = {(0, 0): "Item", (0, 1): "Value", (1, 0): "Single|Joint", (2, 0): "Head|Joint", (2, 1): "900"}
+        with fitz.open() as pdf:
+            self._ruled_table(pdf.new_page(), cells, joined=(1, 0, 1, 1), width=150)
+            pdf.save(pdf_path)
+
+        result = PyMuPDF4LLMParser().parse(Document(source_path=str(pdf_path), format=DocumentFormat.PDF))
+
+        assert any(e.element_type == ElementType.TABLE for e in result.elements)
+        assert [e.content for e in result.elements if e.metadata.extra.get("from_text_layer")] == []
+
+    @pytest.mark.parametrize("lost", [None, "Total due"], ids=["nothing-lost", "a-hidden-line"])
+    def test_a_rotated_page_with_a_table(self, lost: str | None, tmp_path: Path) -> None:
+        """pymupdf4llm turns the page upright, and its table positions are in the upright coordinates."""
+        pdf_path = tmp_path / "turned.pdf"
+        with fitz.open() as pdf:
+            page = pdf.new_page()
+            cells = {(0, 0): "Total", (0, 1): "due", (1, 1): "900", (2, 2): "50"}
+            self._ruled_table(page, cells, joined=(1, 0, 2, 0))
+            if lost:
+                page.insert_text((72, 500), lost, render_mode=3)
+            page.set_rotation(90)
+            pdf.save(pdf_path)
+
+        result = PyMuPDF4LLMParser().parse(Document(source_path=str(pdf_path), format=DocumentFormat.PDF))
+
+        assert any(e.element_type == ElementType.TABLE for e in result.elements)
+        added = [e.content for e in result.elements if e.metadata.extra.get("from_text_layer")]
+        assert added == ([lost] if lost else [])
 
     def test_an_equal_wrapped_and_unwrapped_cell_are_both_counted(self, tmp_path: Path) -> None:
         """One text written over two lines in one cell and over one in another is on the page twice."""
