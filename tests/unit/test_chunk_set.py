@@ -1027,7 +1027,7 @@ def test_other_users_cannot_open_the_lock_file(tmp_path: Path) -> None:
     previous = os.umask(0)
     try:
         with chunk_directory_lock(tmp_path):
-            assert (tmp_path / LOCK_FILE_NAME).stat().st_mode & 0o007 == 0
+            assert (tmp_path / LOCK_FILE_NAME).stat().st_mode & 0o077 == 0
     finally:
         os.umask(previous)
 

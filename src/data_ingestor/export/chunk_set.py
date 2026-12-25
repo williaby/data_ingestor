@@ -97,15 +97,6 @@ def _unlock(fd: int) -> None:
     # elsewhere closing the descriptor releases the lock
 
 
-def _open_lock_file(path: Path) -> int:
-    # Closed to other users: anyone who can open the file can take the lock and turn runs away.
-    try:
-        return os.open(path, os.O_RDWR | os.O_CREAT, 0o640)
-    except PermissionError:
-        # Another user in the group created it. A lock on a local filesystem needs no write access.
-        return os.open(path, os.O_RDONLY)
-
-
 @contextmanager
 def chunk_directory_lock(output_dir: Path) -> Iterator[None]:
     """Hold the one-writer lock on a chunk directory, without waiting for it.
@@ -113,6 +104,10 @@ def chunk_directory_lock(output_dir: Path) -> Iterator[None]:
     The operating system releases the lock when its holder ends, however it ends, so a crash
     leaves nothing to clean up. The empty lock file stays, and is deliberately never removed:
     removing it would let two runs lock two different files.
+
+    The file is open to its owner only, because anyone who can open it can take the lock and turn
+    every run away. So all runs on a directory have to be made by one user (or root). Where another
+    user made the file, remove it while no run is active.
 
     # #CRITICAL: Concurrency: overlapping runs could write consented text back after another run
     # withdrew it, so a second run is refused
@@ -129,7 +124,7 @@ def chunk_directory_lock(output_dir: Path) -> Iterator[None]:
         OSError: If the directory or lock file cannot be created or opened
     """
     output_dir.mkdir(parents=True, exist_ok=True)
-    fd = _open_lock_file(output_dir / LOCK_FILE_NAME)
+    fd = os.open(output_dir / LOCK_FILE_NAME, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         try:
             _lock_without_waiting(fd)

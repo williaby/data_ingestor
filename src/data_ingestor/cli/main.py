@@ -468,7 +468,11 @@ def _chunk_from_llc_manager(
         sys.exit(1)
     except OSError as exc:
         # Per-document file errors are in the report; this is the directory or its lock.
-        console.print(f"[bold red]Error:[/bold red] cannot use the chunk directory: {escape(failure_reason(exc))}")
+        console.print(
+            f"[bold red]Error:[/bold red] cannot use the chunk directory (check who owns it and its .chunk.lock): "
+            f"{escape(failure_reason(exc))}",
+            soft_wrap=True,
+        )
         sys.exit(1)
 
     for document_id, reason in report.unsupported:

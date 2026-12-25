@@ -75,7 +75,8 @@ uv run data-ingestor chunk sample.pdf --document-id <uuid> --entity-id <uuid> --
 # deleted tax return's chunk set without text. Exit status 1 means at least one document failed.
 # A document that can never be chunked (no pages to cite) is listed as unsupported, not failed.
 # Only one run can use an output directory at a time; a second one exits 1. The lock does not reach
-# across hosts, so schedule a single job for a directory that hosts share.
+# across hosts, so schedule a single job for a directory that hosts share. The lock file (.chunk.lock) is
+# open to its owner only, so run every job on a directory as the same user.
 # A run that reads its listings ends with "Next --updated-since: <value>", the value to pass next time,
 # after failed documents too: it does not pass a failed document. The service stamps updated_at when a
 # transaction starts, so a row can commit after a later one was listed: the value is 5 minutes before the

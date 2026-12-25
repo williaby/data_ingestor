@@ -314,6 +314,7 @@ Benchmarking (benchmarking/)
   One run at a time per output directory: `chunk_directory_lock` (`.chunk.lock` in it, released by the
   operating system if the process dies) covers a whole document store run and the single-file write, and
   a second run exits 1. It holds on one host; a directory shared between hosts needs a single scheduler.
+  The lock file is mode 600, so every run on a directory must be made by the same user.
   `reconcile_consent` rewrites a consent-withdrawn tax return's set with no chunks.
   `chunk --from-llc-manager` (`pipeline/documents_sync.py`, client in `sources/documents_api.py`) lists
   documents from the document store's HTTP API (`DATA_INGESTOR_LLC_MANAGER_URL`, key from
