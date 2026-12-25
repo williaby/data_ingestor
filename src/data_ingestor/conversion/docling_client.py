@@ -188,15 +188,37 @@ class DoclingServeClient:
             if size > self._max_upload_bytes:
                 msg = f"{path.name} is larger than the {self._max_upload_bytes} byte upload limit"
                 raise ConversionError(msg)
-            task_id = self._submit(path.name, cast("BinaryIO", _DeadlineReader(handle, deadline)))
+            task_id = self._submit(path.name, cast("BinaryIO", _DeadlineReader(handle, deadline)), deadline)
         self._wait(task_id, path.name, deadline)
         response = self._get(RESULT_PATH.format(task_id=task_id), path.name, deadline)
         return self._parse(response, path.name)
 
-    def _submit(self, filename: str, handle: BinaryIO) -> str:
+    def _request_within(self, method: str, url: str, deadline: float, **kwargs: Any) -> httpx.Response:
+        """Send a request and read the whole reply, giving up at the deadline however slowly it arrives.
+
+        A network timeout starts again with every piece received, so on its own it cannot bound a reply.
+        A read already waiting is not interrupted: it ends by its own network timeout.
+
+        # #CRITICAL: External Resources: one stalled document must not hold up a whole sync run
+        # #VERIFY: tests/unit/test_docling_conversion.py::test_reply_that_trickles_past_the_deadline_is_given_up
+        # and ::test_upload_reply_that_trickles_past_the_deadline_is_given_up
+        """
+        with self._client.stream(method, url, **kwargs) as reply:
+            body = bytearray()
+            for piece in reply.iter_bytes():
+                if time.monotonic() > deadline:
+                    msg = "the reply was still arriving at the deadline"
+                    raise httpx.ReadTimeout(msg, request=reply.request)
+                body += piece
+        # Without the headers: the body is already decoded, and nothing else is read from them
+        return httpx.Response(reply.status_code, content=bytes(body), request=reply.request)
+
+    def _submit(self, filename: str, handle: BinaryIO, deadline: float) -> str:
         try:
-            response = self._client.post(
+            response = self._request_within(
+                "POST",
                 SUBMIT_PATH,
+                deadline,
                 files={"files": (filename, handle, "application/octet-stream")},
                 data=_FORM_FIELDS,
             )
@@ -229,25 +251,6 @@ class DoclingServeClient:
             if pause > 0:
                 time.sleep(pause)
 
-    def _get_within(self, url: str, params: dict[str, float] | None, deadline: float) -> httpx.Response:
-        """GET and read the whole reply, giving up at the deadline however slowly it arrives.
-
-        A network timeout starts again with every piece received, so on its own it cannot bound a reply.
-
-        # #CRITICAL: External Resources: one stalled document must not hold up a whole sync run
-        # #VERIFY: tests/unit/test_docling_conversion.py::test_reply_that_trickles_past_the_deadline_is_given_up
-        """
-        remaining = max(deadline - time.monotonic(), 0.001)  # a negative timeout is a ValueError
-        with self._client.stream("GET", url, params=params, timeout=remaining) as reply:
-            body = bytearray()
-            for piece in reply.iter_bytes():
-                if time.monotonic() > deadline:
-                    msg = "the reply was still arriving at the deadline"
-                    raise httpx.ReadTimeout(msg, request=reply.request)
-                body += piece
-        # Without the headers: the body is already decoded, and nothing else is read from them
-        return httpx.Response(reply.status_code, content=bytes(body), request=reply.request)
-
     def _get(
         self,
         url: str,
@@ -264,7 +267,8 @@ class DoclingServeClient:
                 raise ConversionError(msg)
             attempt += 1
             try:
-                response = self._get_within(url, params, deadline)
+                remaining = max(deadline - time.monotonic(), 0.001)  # a negative timeout is a ValueError
+                response = self._request_within("GET", url, deadline, params=params, timeout=remaining)
             except httpx.HTTPError as exc:  # an undecodable or looping reply too, not only transport errors
                 if attempt >= _MAX_GET_ATTEMPTS:
                     msg = f"docling-serve request failed for {filename}: {type(exc).__name__}"

@@ -155,6 +155,19 @@ def test_upload_that_drains_past_the_deadline_is_given_up(pdf_file: Path, clock:
         client.convert(pdf_file)
 
 
+def test_upload_reply_that_trickles_past_the_deadline_is_given_up(pdf_file: Path, clock: _Clock) -> None:
+    class Trickle(httpx.SyncByteStream):
+        def __iter__(self):
+            for piece in (b'{"task_id": "task-1",', b' "task_status": "pending"}'):
+                clock.now += 1000.0
+                yield piece
+
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, stream=Trickle()))
+
+    with pytest.raises(ConversionError, match=r"request failed.*ReadTimeout"):
+        _client(transport).convert(pdf_file)
+
+
 def test_compressed_result_is_read(pdf_file: Path) -> None:
     compressed = gzip.compress(_document_response().content)
 
