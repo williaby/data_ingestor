@@ -13,17 +13,20 @@ reading application sees the change and removes what it indexed.
 import json
 import logging
 import os
+import sys
 import tempfile
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 import tiktoken
 
-from data_ingestor.core.exceptions import ChunkingError
+from data_ingestor.core.exceptions import ChunkingError, DataIngestorError
 from data_ingestor.core.models import Chunk
+from data_ingestor.export.contract import validate_chunk_set
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +51,12 @@ CARRIED_FIELDS = (
     "sha256",
 )
 
+# The carried fields that say which file a stored set's text came from and who may read it.
+_TEXT_OWNER_FIELDS = ("sha256", "entity_id", "is_confidential")
+
+# Hidden and not ``*.json``, so no reader takes it for a chunk set.
+LOCK_FILE_NAME = ".chunk.lock"
+
 # Mode of a written chunk-set file. #ASSUME: the consuming application reads the directory as a
 # different user (for example from another container), so the file is world-readable and access is
 # controlled by the permissions on the directory. #VERIFY: confirm the reader's uid and, where the
@@ -62,6 +71,73 @@ DEFAULT_FILE_MODE = 0o644
 # classifier.
 TAX_RETURN_CATEGORIES = frozenset({"tax return", "tax returns"})
 TAX_RETURN_DOCUMENT_TYPES = frozenset({"tax return", "tax election"})
+
+
+class ChunkDirectoryBusyError(DataIngestorError):
+    """Another run holds the lock on the chunk directory."""
+
+
+def _lock_without_waiting(fd: int) -> None:
+    """Take an exclusive lock on an open file, raising ``OSError`` when it cannot be had."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # one byte, which may lie past the end of the file
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock(fd: int) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    # elsewhere closing the descriptor releases the lock
+
+
+@contextmanager
+def chunk_directory_lock(output_dir: Path) -> Iterator[None]:
+    """Hold the one-writer lock on a chunk directory, without waiting for it.
+
+    The operating system releases the lock when its holder ends, however it ends, so a crash
+    leaves nothing to clean up. The empty lock file stays, and is deliberately never removed:
+    removing it would let two runs lock two different files.
+
+    The file is open to its owner only, because anyone who can open it can take the lock and turn
+    every run away. So all runs on a directory have to be made by one user (or root). Where another
+    user made the file, remove it while no run is active. The file mode gives this on POSIX only: on
+    Windows the directory's access list has to keep other accounts out.
+
+    # #CRITICAL: Concurrency: overlapping runs could write consented text back after another run
+    # withdrew it, so a second run is refused
+    # #VERIFY: tests/unit/test_chunk_set.py::test_a_second_lock_on_the_chunk_directory_is_refused_until_the_first_is_released
+    # #ASSUME: every writer of the directory runs on one host; a network filesystem may not carry
+    # the lock between hosts
+    # #VERIFY: schedule a single job per chunk directory where it is shared between hosts
+
+    Args:
+        output_dir: Chunk-set directory, created when missing
+
+    Raises:
+        ChunkDirectoryBusyError: If another holder has the lock
+        OSError: If the directory or lock file cannot be created or opened
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(output_dir / LOCK_FILE_NAME, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            _lock_without_waiting(fd)
+        except (BlockingIOError, PermissionError) as exc:
+            msg = f"another chunk run is using {output_dir}; run again when it has finished"
+            raise ChunkDirectoryBusyError(msg) from exc
+        try:
+            yield
+        finally:
+            _unlock(fd)
+    finally:
+        os.close(fd)
 
 
 class ConsentAction(StrEnum):
@@ -250,7 +326,8 @@ def build_chunk_set(
         ChunkingError: If an ID is not a UUID, ``entity_id`` or ``sha256`` is
             missing or empty, ``is_confidential`` is not a boolean, a chunk has
             no valid page range, the document is a tax return without consent
-            on file, or the tiktoken encoding cannot be loaded
+            on file, the tiktoken encoding cannot be loaded, or the result
+            breaks the chunk contract (for example an unknown strategy name)
     """
     document_id = _require_uuid(document_id, "document_id")
     trace_id = _resolve_trace_id(document_id, trace_id)
@@ -280,7 +357,11 @@ def build_chunk_set(
         entry.update(values)
         entries.append(entry)
 
-    return _set_header(document_id, trace_id, chunk_strategy, values, entries)
+    chunk_set = _set_header(document_id, trace_id, chunk_strategy, values, entries)
+    # Checked here, where every set with text is made, and not in the writer: a withdrawal
+    # carries no text and must be written even when an old stored set had odd values.
+    validate_chunk_set(chunk_set)
+    return chunk_set
 
 
 def build_withdrawn_chunk_set(
@@ -384,8 +465,9 @@ def reconcile_consent(
     # #EDGE: Consent is withdrawn after the document was chunked and indexed
     # #VERIFY: tests/unit/test_chunk_set.py::test_withdrawn_consent_rewrites_the_chunk_set
     # #ASSUME: one process at a time reconciles and writes a given document; the read of the
-    # stored set and the write that follows are not atomic together
-    # #VERIFY: run the consent sweep from a single scheduled job per chunk directory
+    # stored set and the write that follows are not atomic together, so callers hold
+    # ``chunk_directory_lock``
+    # #VERIFY: tests/unit/test_chunk_from_llc_manager.py::test_the_directory_stays_locked_for_the_whole_run
 
     Args:
         document_id: Document UUID
@@ -537,6 +619,76 @@ def withdraw_stored_chunk_set(
     return ConsentAction.WITHDRAWN
 
 
+def drop_stale_chunk_text(
+    document_id: str,
+    document_fields: Mapping[str, Any],
+    output_dir: Path,
+    *,
+    file_mode: int = DEFAULT_FILE_MODE,
+) -> bool:
+    """Remove stored text that is out of date for a document that can no longer be chunked.
+
+    No new set will replace an older one for such a document. A stored set made from the same
+    file, for the same entity and with the same confidentiality flag still describes it: its
+    text is kept, so a converter change or fault cannot erase good text, and it takes the
+    record's current document fields. Otherwise the text is from an older file or carries the
+    wrong access fields, and the set is replaced by one with the current fields and no chunks.
+    A stored set that is not valid JSON is replaced too.
+
+    The caller must have checked consent: ``consent_on_file`` is written as given, and a tax
+    return without it keeps no text.
+
+    # #CRITICAL: Security: text must not stay readable under an entity or confidentiality flag the
+    # document no longer has, or stand for a file that has been replaced
+    # #VERIFY: tests/unit/test_chunk_from_llc_manager.py::test_an_unsupported_document_does_not_keep_out_of_date_text
+
+    Args:
+        document_id: Document UUID
+        document_fields: Current document-level values, with the hash of the file as it is now
+        output_dir: Chunk-set directory
+        file_mode: Permission bits of the replacement file; see ``DEFAULT_FILE_MODE``
+
+    Returns:
+        True when the stored text was removed
+
+    Raises:
+        ChunkingError: If the document ID is not a UUID
+        OSError: If the stored set cannot be read or the write fails; it is then unchanged
+    """
+    document_id = _require_uuid(document_id, "document_id")
+    path = _chunk_set_path(output_dir, document_id)
+    if not path.exists():
+        return False
+    try:
+        stored: object = _read_json(path)
+    except (ValueError, RecursionError):
+        stored = None
+    values = _document_values(document_fields, strict=False)
+    if isinstance(stored, dict):
+        chunks = stored.get("chunks")
+        if chunks == []:
+            return False
+        if (
+            isinstance(chunks, list)
+            and all(isinstance(chunk, dict) for chunk in chunks)
+            and all(stored.get(key) == document_fields.get(key) for key in _TEXT_OWNER_FIELDS)
+            and (values["consent_on_file"] or not is_tax_return(values))
+        ):
+            # #CRITICAL: Security: the stored labels say whether deleting the document later removes
+            # the text (``stored_tax_return_ids``), so kept text must not keep old ones
+            # #VERIFY: tests/unit/test_chunk_from_llc_manager.py::test_text_kept_for_an_unsupported_document_takes_the_current_labels
+            entries = [{**chunk, **values} for chunk in chunks]
+            relabelled = {**stored, **values, "document_id": document_id, "chunks": entries}
+            if relabelled != stored:
+                write_chunk_set(relabelled, output_dir, file_mode=file_mode)
+            return False
+    trace_id = _resolve_trace_id(document_id, None)
+    empty = _set_header(document_id, trace_id, DEFAULT_CHUNK_STRATEGY, values, [])
+    write_chunk_set(empty, output_dir, file_mode=file_mode)
+    logger.info("Removed out-of-date chunk text: %s", document_id)
+    return True
+
+
 def _fsync_directory(directory: Path) -> None:
     """Flush a directory entry to disk where the platform allows it."""
     try:
@@ -573,8 +725,9 @@ def write_chunk_set(chunk_set: dict[str, Any], output_dir: Path, *, file_mode: i
     # #VERIFY: tests/unit/test_chunk_set.py::test_failed_write_leaves_no_partial_file and
     # test_write_creates_named_file_without_temp_leftovers (Path.replace is atomic on one filesystem;
     # the temp file lives in the target directory)
-    # #ASSUME: one process at a time writes a given document, since stale temp files are swept
-    # #VERIFY: run the Chunk stage as a single job per chunk directory
+    # #ASSUME: one process at a time writes a given document, since stale temp files are swept;
+    # callers hold ``chunk_directory_lock``
+    # #VERIFY: tests/unit/test_chunk_set.py::test_cli_chunk_refuses_a_directory_another_run_is_using
 
     Args:
         chunk_set: A set from ``build_chunk_set`` or ``build_withdrawn_chunk_set``

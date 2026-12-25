@@ -311,15 +311,21 @@ Benchmarking (benchmarking/)
   is `DATA_INGESTOR_CHUNKS_FILE_MODE` (`644`). The command reads no consent record: it always writes
   `consent_on_file` false and refuses a tax-return category or document type, so use it on made-up
   documents. A partial docling-serve conversion is refused, not written.
+  One run at a time per output directory: `chunk_directory_lock` (`.chunk.lock` in it, released by the
+  operating system if the process dies) covers a whole document store run and the single-file write, and
+  a second run exits 1. It holds on one host; a directory shared between hosts needs a single scheduler.
+  The lock file is mode 600, so every run on a directory must be made by the same user.
   `reconcile_consent` rewrites a consent-withdrawn tax return's set with no chunks.
   `chunk --from-llc-manager` (`pipeline/documents_sync.py`, client in `sources/documents_api.py`) lists
   documents from the document store's HTTP API (`DATA_INGESTOR_LLC_MANAGER_URL`, key from
   `DATA_INGESTOR_LLC_MANAGER_API_KEY` or `_API_KEY_FILE`), downloads each file to a private temp
   directory, and chunks it. `--updated-since` limits the document listing only (and the service stamps
-  `updated_at` when a transaction starts, so the next mark must overlap: at least 5 minutes before the
-  "Newest updated_at listed" the run prints): every run also lists
+  `updated_at` when a transaction starts, so the next mark must overlap: the run prints "Next
+  --updated-since", 5 minutes before the newest `updated_at` listed or the oldest failed one): every run also lists
   the whole Tax Returns category and reconciles consent for each, and consent is re-read from the
-  current record before conversion and again before the write. It exits 1 if any document failed. The
+  current record before conversion and again before the write. It exits 1 if any document failed (one
+  that can never be chunked is reported as unsupported instead, and its stored set keeps its text only
+  when the file, entity and confidentiality flag are unchanged). The
   single-file options and `FILE_PATH` are refused with this flag. A listing is read again once when a
   page's total differs from page 1's or the rows read do not match that total (an edit mid-paging can
   skip a row), then fails the run.

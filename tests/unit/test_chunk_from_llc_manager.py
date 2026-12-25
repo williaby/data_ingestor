@@ -4,6 +4,7 @@ The document store is an in-process fake (see tests/documents_api_fake.py) and d
 the tokenizer are faked as in test_chunk_set.py. All documents and IDs are synthetic.
 """
 
+import hashlib
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -12,13 +13,15 @@ from typing import Any
 
 import httpx
 import pytest
+import tiktoken
 from click.testing import CliRunner, Result
 
 from data_ingestor.cli.main import cli
 from data_ingestor.conversion import ConversionResult
-from data_ingestor.core.exceptions import ConversionError
+from data_ingestor.core.exceptions import ConversionError, UnsupportedDocumentError
+from data_ingestor.export import ChunkDirectoryBusyError, chunk_directory_lock, stored_consent
 from data_ingestor.export import chunk_set as chunk_set_module
-from data_ingestor.export import stored_consent
+from data_ingestor.pipeline.documents_sync import SyncReport
 from tests.docling_fixtures import WordTokenizer, build_sample_docling_json
 from tests.documents_api_fake import (
     API_KEY,
@@ -44,6 +47,7 @@ class Pipeline:
         self.converted: list[str] = []
         self.status = "success"
         self.errors: dict[str, Exception] = {}
+        self.pageless: set[str] = set()  # converted without page numbers, as a text file is
         self.on_convert: Callable[[Path], None] | None = None
 
 
@@ -68,7 +72,8 @@ def pipeline(monkeypatch: pytest.MonkeyPatch) -> Pipeline:
                 state.on_convert(path)
             if path.stem in state.errors:
                 raise state.errors[path.stem]
-            return ConversionResult(build_sample_docling_json(), state.status, path.name)
+            tree = build_sample_docling_json(with_pages=path.stem not in state.pageless)
+            return ConversionResult(tree, state.status, path.name)
 
     def fake_load_tokenizer(_name: str, _max_tokens: int, revision: str | None = None) -> WordTokenizer:
         return WordTokenizer(max_tokens=64)
@@ -81,6 +86,9 @@ def pipeline(monkeypatch: pytest.MonkeyPatch) -> Pipeline:
 @pytest.fixture
 def scratch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A private temp directory, so a test can check nothing is left behind."""
+    # tiktoken downloads its vocabulary into the temp directory on first use; load it before the
+    # redirect, or a test that happens to run first in its process finds the download left behind
+    tiktoken.get_encoding("cl100k_base")
     directory = tmp_path / "scratch"
     directory.mkdir()
     monkeypatch.setenv("TMPDIR", str(directory))
@@ -220,7 +228,16 @@ def test_the_run_reports_the_newest_updated_at_it_saw(
     assert "2026-03-01T13:00:00+00:00" in result.output
 
 
-def test_the_run_says_the_next_updated_since_must_overlap_the_newest_updated_at(
+def next_mark(result: Result) -> str:
+    """The one value the run says to pass as --updated-since next time."""
+    values = [
+        line.split(": ", 1)[1] for line in result.output.splitlines() if line.startswith("Next --updated-since: ")
+    ]
+    assert len(values) == 1, result.output
+    return values[0]
+
+
+def test_the_next_updated_since_overlaps_the_newest_updated_at_by_five_minutes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     pipeline: Pipeline,
@@ -230,7 +247,86 @@ def test_the_run_says_the_next_updated_since_must_overlap_the_newest_updated_at(
     # one was listed: a caller that polls with the newest value as it stands would miss it
     use_api(monkeypatch, FakeDocumentsApi([make_document(updated_at=T0)]))
     result = run(tmp_path / "out")
-    assert "pass a value at least 5 minutes earlier than this" in result.output
+    assert next_mark(result) == "2026-03-01T11:55:00+00:00"
+
+
+def test_the_next_updated_since_never_passes_a_failed_document(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    bad = make_document(updated_at=T0)
+    good = make_document(updated_at=T0 + timedelta(hours=3))
+    use_api(monkeypatch, FakeDocumentsApi([bad, good]))
+    pipeline.errors[bad["id"]] = ConversionError("docling-serve returned HTTP 504")
+    out = tmp_path / "out"
+
+    failed = run(out)
+
+    assert failed.exit_code == 1
+    assert next_mark(failed) == "2026-03-01T11:55:00+00:00"
+    # following that advice retries the document that failed
+    pipeline.errors.clear()
+    retried = run(out, "--updated-since", next_mark(failed))
+    assert retried.exit_code == 0, retried.output
+    assert written(out) == {bad["id"], good["id"]}
+    assert next_mark(retried) == "2026-03-01T14:55:00+00:00"
+
+
+def test_a_failure_of_unknown_age_keeps_the_callers_updated_since(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    # a stored set the listings do not reach, and the API cannot say when its document changed
+    stored = make_document(category="Other", document_type="tax_return", consent_on_file=True, updated_at=T0)
+    api = FakeDocumentsApi([stored])
+    use_api(monkeypatch, api)
+    out = tmp_path / "out"
+    write_consented_set(out, stored)
+    api.add(make_document(updated_at=T0 + timedelta(days=2)))
+    api.detail_status[stored["id"]] = 500
+    since = "2026-03-02T00:00:00+00:00"
+
+    with_mark = run(out, "--updated-since", since)
+
+    assert with_mark.exit_code == 1
+    assert next_mark(with_mark) == since
+
+
+def test_a_run_that_lists_nothing_keeps_the_callers_updated_since(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    use_api(monkeypatch, FakeDocumentsApi([make_document(updated_at=T0)]))
+    result = run(tmp_path / "out", "--updated-since", "2026-04-01T00:00:00+00:00")
+    assert result.exit_code == 0, result.output
+    assert next_mark(result) == "2026-04-01T00:00:00+00:00"
+
+
+@pytest.mark.parametrize(
+    ("updated_since", "newest", "failed", "expected"),
+    [
+        (None, None, [], None),
+        (None, T0, [None], None),
+        (T0, T0 + timedelta(days=1), [None, T0 - timedelta(days=1)], T0 - timedelta(days=1, minutes=5)),
+        (T0, None, [T0 - timedelta(days=9)], T0 - timedelta(days=9, minutes=5)),
+        # the documents API may send a time without a zone, which is read as UTC
+        (T0, T0.replace(tzinfo=None) + timedelta(days=1), [None], T0),
+    ],
+)
+def test_the_next_updated_since_is_the_earliest_safe_time(
+    updated_since: datetime | None,
+    newest: datetime | None,
+    failed: list[datetime | None],
+    expected: datetime | None,
+) -> None:
+    report = SyncReport(updated_since=updated_since, newest_updated_at=newest, failed_updated_at=failed)
+    assert report.next_updated_since == expected
 
 
 def test_a_run_with_nothing_to_do_succeeds(
@@ -244,7 +340,7 @@ def test_a_run_with_nothing_to_do_succeeds(
     assert result.exit_code == 0, result.output
     assert written(tmp_path / "out") == set()
     assert "Newest updated_at listed: none" in result.output
-    assert "at least 5 minutes" not in result.output  # no value was listed, so there is nothing to back off from
+    assert next_mark(result) == "none (run without --updated-since)"
 
 
 def test_a_partial_conversion_is_not_written_and_fails_the_run(
@@ -347,6 +443,295 @@ def test_a_document_with_a_missing_file_fails_the_run(
     assert result.exit_code == 1
     assert doc["id"] in result.output
     assert written(tmp_path / "out") == set()
+
+
+# --- one bad document never stops the run ----------------------------------------------
+
+PRIVATE_TEXT = "ZEBRA-PRIVATE-SENTENCE"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        IndexError(PRIVATE_TEXT),
+        AttributeError(PRIVATE_TEXT),
+        KeyError(PRIVATE_TEXT),
+        RuntimeError(PRIVATE_TEXT),
+        ValueError(PRIVATE_TEXT),
+    ],
+    ids=lambda error: type(error).__name__,
+)
+def test_an_unexpected_error_in_one_document_does_not_stop_later_withdrawals(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+    caplog: pytest.LogCaptureFixture,
+    error: Exception,
+) -> None:
+    # a malformed tree raises errors of this kind from inside the converter's libraries, and their
+    # messages can quote the document
+    taxed = make_tax_return(consent_on_file=True, updated_at=T0 + timedelta(hours=1))
+    api = FakeDocumentsApi([taxed])
+    use_api(monkeypatch, api)
+    out = tmp_path / "out"
+    write_consented_set(out, taxed)
+    bad = api.add(make_document(updated_at=T0))
+    api.set_consent(taxed["id"], False)
+    pipeline.errors[bad["id"]] = error
+
+    result = run(out)
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), repr(result.exception)  # reported, not a crash
+    assert load(out, taxed["id"])["chunks"] == []
+    assert f"{bad['id']}: unexpected {type(error).__name__}" in result.output
+    assert "withdrawn 1" in result.output
+    assert PRIVATE_TEXT not in result.output
+    assert PRIVATE_TEXT not in caplog.text
+
+
+def test_a_file_error_is_reported_without_the_file_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    doc = make_document(updated_at=T0)
+    use_api(monkeypatch, FakeDocumentsApi([doc]))
+    pipeline.errors[doc["id"]] = FileNotFoundError(2, "No such file or directory", f"/srv/{PRIVATE_TEXT}.pdf")
+
+    result = run(tmp_path / "out")
+
+    assert result.exit_code == 1
+    assert f"{doc['id']}: file operation failed (FileNotFoundError: No such file or directory)" in result.output
+    assert PRIVATE_TEXT not in result.output
+    assert PRIVATE_TEXT not in caplog.text
+
+
+def test_a_file_error_with_no_error_number_does_not_stop_the_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    # OSError takes whatever it is given: with two strings, its errno is a string
+    bad = make_document(updated_at=T0)
+    good = make_document(updated_at=T0 + timedelta(hours=1))
+    use_api(monkeypatch, FakeDocumentsApi([bad, good]))
+    pipeline.errors[bad["id"]] = OSError(PRIVATE_TEXT, PRIVATE_TEXT)
+    out = tmp_path / "out"
+
+    result = run(out)
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
+    assert f"{bad['id']}: file operation failed (OSError)" in result.output
+    assert written(out) == {good["id"]}
+    assert PRIVATE_TEXT not in result.output
+
+
+def test_a_time_without_a_zone_among_zoned_ones_does_not_stop_the_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    taxed = make_tax_return(consent_on_file=True, updated_at=T0)
+    api = FakeDocumentsApi([taxed])
+    use_api(monkeypatch, api)
+    out = tmp_path / "out"
+    write_consented_set(out, taxed)
+    api.set_consent(taxed["id"], False)
+    odd = api.add(make_document(updated_at=T0))
+    odd["updated_at"] = "2026-03-01T13:00:00"  # read as UTC
+
+    result = run(out)
+
+    assert result.exit_code == 0, f"{result.output}{result.exception!r}"
+    assert load(out, taxed["id"])["chunks"] == []
+    assert odd["id"] in written(out)
+    assert next_mark(result) == "2026-03-01T12:55:00+00:00"
+
+
+# --- documents that can never be chunked -----------------------------------------------
+
+NO_PAGES = "the document has no pages"
+
+
+def test_an_unsupported_document_is_listed_apart_and_does_not_fail_the_run_or_hold_the_mark(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    pageless = make_document(updated_at=T0, mime_type="text/plain")
+    good = make_document(updated_at=T0 + timedelta(hours=3))
+    use_api(monkeypatch, FakeDocumentsApi([pageless, good]))
+    pipeline.errors[pageless["id"]] = UnsupportedDocumentError(NO_PAGES)
+    out = tmp_path / "out"
+
+    result = run(out)
+
+    assert result.exit_code == 0, result.output
+    assert written(out) == {good["id"]}
+    assert f"Unsupported {pageless['id']}: {NO_PAGES}" in result.output
+    assert "unsupported 1, failed 0" in result.output
+    assert next_mark(result) == "2026-03-01T14:55:00+00:00"
+
+
+def test_a_document_without_page_numbers_is_reported_unsupported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    pageless = make_document(updated_at=T0, mime_type="text/plain")
+    use_api(monkeypatch, FakeDocumentsApi([pageless]))
+    pipeline.pageless.add(pageless["id"])
+    out = tmp_path / "out"
+
+    result = run(out)
+
+    assert result.exit_code == 0, result.output
+    assert written(out) == set()
+    assert f"Unsupported {pageless['id']}: " in result.output
+    assert "has no page numbers" in result.output
+    assert "unsupported 1, failed 0" in result.output
+
+
+def chunked_then_unsupported(
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    out: Path,
+    **changes: Any,
+) -> tuple[FakeDocumentsApi, dict[str, Any], Result]:
+    """Chunk a document, change it, and run again with the converter finding no pages."""
+    doc = make_document(updated_at=T0, is_confidential=False)
+    api = FakeDocumentsApi([doc])
+    use_api(monkeypatch, api)
+    assert run(out).exit_code == 0
+    assert load(out, doc["id"])["chunks"]
+    doc.update(changes)
+    pipeline.errors[doc["id"]] = UnsupportedDocumentError(NO_PAGES)
+    return api, doc, run(out)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"_content": b"a new upload", "sha256": hashlib.sha256(b"a new upload").hexdigest()},
+        {"is_confidential": True},
+        {"entity_id": "22222222-2222-4222-8222-222222222222"},
+    ],
+    ids=["new-file", "now-confidential", "moved-entity"],
+)
+def test_an_unsupported_document_does_not_keep_out_of_date_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+    changes: dict[str, Any],
+) -> None:
+    out = tmp_path / "out"
+
+    _api, doc, result = chunked_then_unsupported(monkeypatch, pipeline, out, **changes)
+
+    assert result.exit_code == 0, result.output
+    data = load(out, doc["id"])
+    assert data["chunks"] == []
+    assert data["total_chunks"] == 0
+    assert data["sha256"] == doc["sha256"]
+    assert data["entity_id"] == doc["entity_id"]
+    assert data["is_confidential"] is doc["is_confidential"]
+    assert "stored text was out of date and was removed" in result.output
+
+
+def test_an_unsupported_document_keeps_the_text_made_from_the_same_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    # a converter change or fault that loses page numbers must not erase text that is still right
+    out = tmp_path / "out"
+
+    _api, doc, result = chunked_then_unsupported(monkeypatch, pipeline, out, title="Renamed Synthetic Agreement")
+
+    assert result.exit_code == 0, result.output
+    assert load(out, doc["id"])["chunks"]
+    assert "was removed" not in result.output
+
+
+def test_text_kept_for_an_unsupported_document_takes_the_current_labels(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    # the stored labels decide whether deleting the document later removes its text
+    out = tmp_path / "out"
+    labels = {"category": "Tax Returns", "document_type": "tax_return", "consent_on_file": True, "title": "Renamed"}
+
+    api, doc, result = chunked_then_unsupported(monkeypatch, pipeline, out, **labels)
+
+    assert result.exit_code == 0, result.output
+    data = load(out, doc["id"])
+    assert data["chunks"]  # the same file, so the text still describes it
+    for entry in (data, *data["chunks"]):
+        assert {key: entry[key] for key in labels} == labels
+    pipeline.converted.clear()
+    assert run(out, "--updated-since", "2026-04-01").exit_code == 0
+    assert pipeline.converted == []  # consented and unchanged, so not converted on every run
+    api.delete(doc["id"])
+    assert run(out).exit_code == 0
+    assert load(out, doc["id"])["chunks"] == []
+
+
+def test_an_unsupported_tax_return_keeps_its_consent_and_is_not_converted_again(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    doc = make_tax_return(consent_on_file=True, updated_at=T0)
+    api = FakeDocumentsApi([doc])
+    use_api(monkeypatch, api)
+    out = tmp_path / "out"
+    write_consented_set(out, doc)
+    doc.update(_content=b"a new upload", sha256=hashlib.sha256(b"a new upload").hexdigest())
+    pipeline.errors[doc["id"]] = UnsupportedDocumentError(NO_PAGES)
+
+    assert run(out).exit_code == 0
+    assert load(out, doc["id"])["chunks"] == []
+    assert stored_consent(out, doc["id"]) is True
+    pipeline.converted.clear()
+    assert run(out, "--updated-since", "2026-04-01").exit_code == 0
+
+    assert pipeline.converted == []
+
+
+def test_consent_withdrawn_while_an_unsupported_tax_return_converts_is_applied(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    doc = make_tax_return(consent_on_file=True, updated_at=T0)
+    api = FakeDocumentsApi([doc])
+    use_api(monkeypatch, api)
+    out = tmp_path / "out"
+    write_consented_set(out, doc)
+    pipeline.on_convert = lambda _path: api.set_consent(doc["id"], False)
+    pipeline.errors[doc["id"]] = UnsupportedDocumentError(NO_PAGES)
+
+    result = run(out)
+
+    assert result.exit_code == 0, result.output
+    assert "withdrawn 1" in result.output
+    assert load(out, doc["id"])["chunks"] == []
+    assert load(out, doc["id"])["consent_on_file"] is False
 
 
 # --- consent: every Tax Returns document, every run --------------------------------------
@@ -562,6 +947,44 @@ def test_consent_withdrawn_while_converting_a_first_chunk_set_leaves_no_text(
     assert written(out) == set()
 
 
+@pytest.mark.parametrize(
+    "changes",
+    [
+        # a new upload under the same labels: only the time says so
+        {"updated_at": (T0 + timedelta(hours=1)).isoformat()},
+        # a label changed without the time moving
+        {"is_confidential": True},
+        {"entity_id": "22222222-2222-4222-8222-222222222222", "updated_at": (T0 + timedelta(hours=1)).isoformat()},
+    ],
+    ids=["updated_at", "label", "both"],
+)
+def test_a_record_that_changed_during_conversion_is_not_written_and_is_retried(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+    changes: dict[str, Any],
+) -> None:
+    doc = make_document(updated_at=T0, is_confidential=False)
+    api = FakeDocumentsApi([doc])
+    use_api(monkeypatch, api)
+    out = tmp_path / "out"
+    assert run(out).exit_code == 0
+    before = (out / f"{doc['id']}.json").read_bytes()
+    pipeline.on_convert = lambda _path: doc.update(changes)
+
+    result = run(out)
+
+    assert result.exit_code == 1
+    assert f"{doc['id']}: the record changed while the file was converted" in result.output
+    assert (out / f"{doc['id']}.json").read_bytes() == before  # nothing built from the old record
+    pipeline.on_convert = None
+    retried = run(out)
+    assert retried.exit_code == 0, retried.output
+    assert load(out, doc["id"])["is_confidential"] is doc["is_confidential"]
+    assert load(out, doc["id"])["entity_id"] == doc["entity_id"]
+
+
 def test_a_failed_withdrawal_write_fails_the_run_and_the_others_still_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -589,6 +1012,66 @@ def test_a_failed_withdrawal_write_fails_the_run_and_the_others_still_run(
     # the stored set still holds text, so the failure must be loud
     assert stored_consent(out, taxed["id"]) is True
     assert other["id"] in written(out)
+
+
+def test_every_consent_withdrawal_is_on_disk_before_the_first_conversion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    # a conversion can take minutes, fail, or be where the job is killed
+    withdrawn = make_tax_return(consent_on_file=True, updated_at=T0 + timedelta(hours=2))
+    deleted = make_tax_return(consent_on_file=True, updated_at=T0 + timedelta(hours=3))
+    api = FakeDocumentsApi([withdrawn, deleted])
+    use_api(monkeypatch, api)
+    out = tmp_path / "out"
+    write_consented_set(out, withdrawn)
+    slow = api.add(make_document(updated_at=T0))  # earlier than both, so it comes first in order
+    api.set_consent(withdrawn["id"], False)
+    api.delete(deleted["id"])
+    text_at_first_conversion: list[int] = []
+    pipeline.on_convert = lambda _path: text_at_first_conversion.extend(
+        len(load(out, doc["id"])["chunks"]) for doc in (withdrawn, deleted)
+    )
+    pipeline.errors[slow["id"]] = ConversionError("docling-serve returned HTTP 504")
+
+    result = run(out)
+
+    assert text_at_first_conversion == [0, 0], result.output
+    # each document is reported once
+    assert "Chunked 0, withdrawn 2, skipped 0, unchanged 0" in result.output
+    assert "failed 1" in result.output
+
+
+def test_consent_withdrawn_between_the_two_listings_is_applied_before_any_conversion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    taxed = make_tax_return(consent_on_file=True, updated_at=T0 + timedelta(hours=1))
+    api = FakeDocumentsApi([taxed])
+    use_api(monkeypatch, api)
+    out = tmp_path / "out"
+    write_consented_set(out, taxed)
+    api.add(make_document(updated_at=T0))
+    real_list = api._list
+
+    def withdraw_after_the_first_listing(query: dict[str, str]) -> httpx.Response:
+        response = real_list(query)
+        if "category" not in query:
+            api.set_consent(taxed["id"], False)
+        return response
+
+    monkeypatch.setattr(api, "_list", withdraw_after_the_first_listing)
+    text_at_first_conversion: list[int] = []
+    pipeline.on_convert = lambda _path: text_at_first_conversion.append(len(load(out, taxed["id"])["chunks"]))
+
+    result = run(out)
+
+    assert result.exit_code == 0, result.output
+    assert text_at_first_conversion == [0]
 
 
 # --- deleted tax returns ------------------------------------------------------------------
@@ -855,6 +1338,128 @@ def test_a_stored_tax_return_the_api_cannot_check_fails_the_run(
     assert doc["id"] in result.output
     assert "HTTP 500" in result.output
     assert stored_consent(out, doc["id"]) is True
+
+
+# --- one bad record in a listing ------------------------------------------------------------
+
+
+def test_one_invalid_record_in_a_listing_does_not_keep_withdrawn_or_deleted_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    withdrawn = make_tax_return(consent_on_file=True, updated_at=T0)
+    deleted = make_tax_return(consent_on_file=True, updated_at=T0)
+    garbled = make_tax_return(consent_on_file=True, updated_at=T0)
+    api = FakeDocumentsApi([withdrawn, deleted, garbled])
+    use_api(monkeypatch, api)
+    out = tmp_path / "out"
+    write_consented_set(out, withdrawn)
+    api.set_consent(withdrawn["id"], False)
+    api.delete(deleted["id"])
+    garbled["consent_on_file"] = "false"  # not a boolean, so the client rejects the record
+    api.add(make_document(updated_at=T0))
+    pipeline.converted.clear()
+
+    result = run(out)
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
+    assert "failed validation" in result.output
+    assert "withdrawn 2, failed 1" in result.output.replace("\n", " ")
+    assert load(out, withdrawn["id"])["chunks"] == []
+    assert load(out, deleted["id"])["chunks"] == []
+    assert load(out, garbled["id"])["chunks"]  # its own record cannot be read, so it is only reported
+    assert pipeline.converted == []
+
+
+# --- one run at a time ----------------------------------------------------------------------
+
+
+def test_a_run_is_refused_while_another_is_using_the_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    api = FakeDocumentsApi([make_document(updated_at=T0)])
+    use_api(monkeypatch, api)
+    out = tmp_path / "out"
+
+    with chunk_directory_lock(out):
+        result = run(out)
+
+    assert result.exit_code == 1
+    assert "another chunk run is using" in result.output
+    assert "Traceback" not in result.output
+    assert api.requests == []
+    assert written(out) == set()
+
+
+def test_the_directory_stays_locked_for_the_whole_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    use_api(monkeypatch, FakeDocumentsApi([make_document(updated_at=T0), make_document(updated_at=T0)]))
+    out = tmp_path / "out"
+    refused: list[bool] = []
+
+    def second_run(_path: Path) -> None:
+        try:
+            with chunk_directory_lock(out):
+                refused.append(False)
+        except ChunkDirectoryBusyError:
+            refused.append(True)
+
+    pipeline.on_convert = second_run
+
+    assert run(out).exit_code == 0
+
+    assert refused == [True, True]
+    with chunk_directory_lock(out):  # released when the run ended
+        pass
+
+
+def test_an_unusable_chunk_directory_fails_the_run_without_a_traceback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    use_api(monkeypatch, FakeDocumentsApi([make_document(updated_at=T0)]))
+    (tmp_path / "file").write_text("not a directory", encoding="utf-8")
+
+    result = run(tmp_path / "file" / "out")
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
+    assert "cannot use the chunk directory" in result.output
+    assert pipeline.converted == []
+
+
+def test_a_client_that_cannot_be_set_up_is_not_blamed_on_the_chunk_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    use_api(monkeypatch, FakeDocumentsApi([make_document(updated_at=T0)]))
+
+    def missing_trust_store(**_kwargs: object) -> httpx.BaseTransport:
+        # what a wrong SSL_CERT_FILE does while the client is being built
+        raise FileNotFoundError(2, "No such file or directory")
+
+    monkeypatch.setattr(httpx, "HTTPTransport", missing_trust_store)
+
+    result = run(tmp_path / "out")
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
+    assert "cannot set up the documents API client" in result.output
+    assert "chunk directory" not in result.output
 
 
 # --- configuration, options and API errors ---------------------------------------------

@@ -3,14 +3,19 @@
 import hashlib
 import json
 import logging
+import os
+import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import tiktoken
 from click.testing import CliRunner
+from pydantic import TypeAdapter, ValidationError
 
 from data_ingestor.chunking import HybridDocumentChunker
 from data_ingestor.cli.main import cli
@@ -18,9 +23,12 @@ from data_ingestor.conversion import ConversionResult, docling_json_to_document
 from data_ingestor.core.exceptions import ChunkingError, ConversionError
 from data_ingestor.core.models import Chunk
 from data_ingestor.export import (
+    ChunkDirectoryBusyError,
     ConsentAction,
     build_chunk_set,
     build_withdrawn_chunk_set,
+    chunk_directory_lock,
+    drop_stale_chunk_text,
     is_tax_return,
     reconcile_consent,
     stored_consent,
@@ -28,6 +36,7 @@ from data_ingestor.export import (
     withdraw_stored_chunk_set,
     write_chunk_set,
 )
+from data_ingestor.export.chunk_set import LOCK_FILE_NAME
 from tests.docling_fixtures import WordTokenizer, build_sample_docling_json
 
 pytestmark = pytest.mark.unit
@@ -433,6 +442,34 @@ def test_cli_chunk_reports_a_conversion_error(tmp_path: Path, monkeypatch: pytes
     assert result.exit_code == 1
     assert "Error:" in result.output
     assert "HTTP 503" in result.output
+    assert not out.exists()
+
+
+def test_cli_chunk_reports_an_unexpected_error_by_type_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_pipeline(monkeypatch, _fake_client(error=IndexError("ZEBRA-PRIVATE-SENTENCE")))
+    out = tmp_path / "out"
+    result = CliRunner().invoke(cli, _chunk_args(_source(tmp_path), "--output-dir", str(out)))
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
+    assert "unexpected IndexError" in result.output
+    assert "ZEBRA" not in result.output
+    assert not out.exists()
+
+
+def test_cli_chunk_does_not_show_the_input_a_validation_error_quotes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # pydantic's error is a ValueError, and its text repeats the rejected value
+    number = TypeAdapter(int)
+    with pytest.raises(ValidationError) as raised:
+        number.validate_python("see [1] ZEBRA-PRIVATE-SENTENCE")
+    _patch_pipeline(monkeypatch, _fake_client(error=raised.value))
+    out = tmp_path / "out"
+    result = CliRunner().invoke(cli, _chunk_args(_source(tmp_path), "--output-dir", str(out)))
+    assert result.exit_code == 1
+    assert "unexpected ValidationError" in result.output
+    assert "ZEBRA" not in result.output
     assert not out.exists()
 
 
@@ -933,3 +970,141 @@ def test_a_failed_withdrawal_write_is_raised_and_leaves_the_stored_set(
     with pytest.raises(OSError, match="disk full"):
         withdraw_stored_chunk_set(DOC_ID, tmp_path)
     assert (tmp_path / f"{DOC_ID}.json").read_bytes() == before
+
+
+# --- out-of-date text of a document that can no longer be chunked ------------------------
+
+
+def test_drop_stale_chunk_text_leaves_a_missing_or_text_free_set_alone(tmp_path: Path) -> None:
+    assert drop_stale_chunk_text(DOC_ID, DOC_META, tmp_path) is False
+    assert list(tmp_path.iterdir()) == []
+    write_chunk_set(build_withdrawn_chunk_set(DOC_ID, DOC_META), tmp_path)
+    before = (tmp_path / f"{DOC_ID}.json").read_bytes()
+
+    assert drop_stale_chunk_text(DOC_ID, {**DOC_META, "sha256": "b" * 64}, tmp_path) is False
+
+    assert (tmp_path / f"{DOC_ID}.json").read_bytes() == before
+
+
+def test_drop_stale_chunk_text_replaces_a_set_that_is_not_json(tmp_path: Path) -> None:
+    (tmp_path / f"{DOC_ID}.json").write_text('{"chunks": [{"text": "old', encoding="utf-8")
+
+    assert drop_stale_chunk_text(DOC_ID, DOC_META, tmp_path) is True
+
+    stored = json.loads((tmp_path / f"{DOC_ID}.json").read_text(encoding="utf-8"))
+    assert stored["chunks"] == []
+    assert stored["sha256"] == DOC_META["sha256"]
+
+
+def test_drop_stale_chunk_text_keeps_no_text_of_a_tax_return_without_consent(tmp_path: Path) -> None:
+    write_chunk_set(build_chunk_set(DOC_ID, _chunks(), "hybrid", document_fields=DOC_META), tmp_path)
+    fields = {**DOC_META, "category": "Tax Returns", "consent_on_file": False}
+
+    assert drop_stale_chunk_text(DOC_ID, fields, tmp_path) is True
+
+    stored = json.loads((tmp_path / f"{DOC_ID}.json").read_text(encoding="utf-8"))
+    assert stored["chunks"] == []
+    assert stored["category"] == "Tax Returns"
+
+
+# --- one run at a time per chunk directory --------------------------------------------
+
+
+def test_a_second_lock_on_the_chunk_directory_is_refused_until_the_first_is_released(tmp_path: Path) -> None:
+    out = tmp_path / "chunks"
+    with chunk_directory_lock(out):
+        with pytest.raises(ChunkDirectoryBusyError, match="another chunk run"), chunk_directory_lock(out):
+            pass
+        assert stored_tax_return_ids(out) == []
+        assert list(out.glob("*.json")) == []
+    with chunk_directory_lock(out):
+        pass
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_other_users_cannot_open_the_lock_file(tmp_path: Path) -> None:
+    # anyone who can open the file can take the lock and turn every run away
+    previous = os.umask(0)
+    try:
+        with chunk_directory_lock(tmp_path):
+            assert (tmp_path / LOCK_FILE_NAME).stat().st_mode & 0o077 == 0
+    finally:
+        os.umask(previous)
+
+
+def test_a_killed_run_leaves_no_stale_lock(tmp_path: Path) -> None:
+    code = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "from data_ingestor.export import chunk_directory_lock\n"
+        "with chunk_directory_lock(Path(sys.argv[1])):\n"
+        "    print('locked', flush=True)\n"
+        "    time.sleep(120)\n"
+    )
+    command = [sys.executable, "-c", code, str(tmp_path)]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as child:  # noqa: S603
+        try:
+            assert child.stdout is not None
+            assert any(line.strip() == "locked" for line in child.stdout)  # imports may print first
+            with pytest.raises(ChunkDirectoryBusyError), chunk_directory_lock(tmp_path):
+                pass
+        finally:
+            child.kill()
+    # On Windows a venv's python is a launcher: killing it ends the interpreter that holds the lock
+    # a moment later, so the lock is not necessarily free the instant the kill returns.
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            with chunk_directory_lock(tmp_path):
+                return
+        except ChunkDirectoryBusyError:
+            assert time.monotonic() < deadline, "the lock outlived its holder"
+            time.sleep(0.05)
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_the_lock_needs_no_fcntl_on_windows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held: bool) -> None:
+    calls: list[int] = []
+
+    def locking(_fd: int, mode: int, _size: int) -> None:
+        calls.append(mode)
+        if held:
+            raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=locking))
+    monkeypatch.setitem(sys.modules, "fcntl", None)  # importing it now fails, as it does on Windows
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    if held:
+        with pytest.raises(ChunkDirectoryBusyError), chunk_directory_lock(tmp_path):
+            pass
+        assert calls == [2]
+    else:
+        with chunk_directory_lock(tmp_path):
+            assert calls == [2]
+        assert calls == [2, 0]
+
+
+def test_cli_chunk_refuses_a_directory_another_run_is_using(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_pipeline(monkeypatch)
+    out = tmp_path / "out"
+    with chunk_directory_lock(out):
+        result = CliRunner().invoke(cli, _chunk_args(_source(tmp_path), "--output-dir", str(out)))
+    assert result.exit_code == 1
+    assert "another chunk run" in result.output
+    assert list(out.glob("*.json")) == []
+
+
+def test_cli_chunk_shows_a_directory_name_that_looks_like_markup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_pipeline(monkeypatch)
+    out = tmp_path / "chunks[/x]"
+    with chunk_directory_lock(out):
+        result = CliRunner().invoke(cli, _chunk_args(_source(tmp_path), "--output-dir", str(out)))
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
+    assert "another chunk run" in result.output
+    written = CliRunner().invoke(cli, _chunk_args(_source(tmp_path), "--output-dir", str(out)))
+    assert written.exit_code == 0, repr(written.exception)

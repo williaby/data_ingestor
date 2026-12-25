@@ -1,0 +1,292 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "AudioFields": {
+      "additionalProperties": true,
+      "description": "Timing and speaker of an audio chunk (section 3.3).",
+      "properties": {
+        "start_ms": {
+          "minimum": 0,
+          "title": "Start Ms",
+          "type": "integer"
+        },
+        "end_ms": {
+          "minimum": 0,
+          "title": "End Ms",
+          "type": "integer"
+        },
+        "speaker_id": {
+          "title": "Speaker Id",
+          "type": "string"
+        },
+        "confidence": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Confidence",
+          "type": "number"
+        }
+      },
+      "required": [
+        "start_ms",
+        "end_ms",
+        "speaker_id",
+        "confidence"
+      ],
+      "title": "AudioFields",
+      "type": "object"
+    },
+    "RAGChunk": {
+      "additionalProperties": true,
+      "allOf": [
+        {
+          "else": {
+            "properties": {
+              "audio_fields": {
+                "type": "null"
+              }
+            }
+          },
+          "if": {
+            "properties": {
+              "source_track": {
+                "const": "audio"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "audio_fields": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "audio_fields"
+            ]
+          }
+        },
+        {
+          "oneOf": [
+            {
+              "properties": {
+                "trust_score": {
+                  "type": "null"
+                },
+                "ocr_engine_provenance": {
+                  "type": "null"
+                },
+                "hallucination_risk": {
+                  "type": "null"
+                }
+              }
+            },
+            {
+              "properties": {
+                "trust_score": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "ocr_engine_provenance": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "hallucination_risk": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "description": "One chunk (section 3.2).",
+      "properties": {
+        "chunk_id": {
+          "format": "uuid",
+          "title": "Chunk Id",
+          "type": "string"
+        },
+        "document_id": {
+          "format": "uuid",
+          "title": "Document Id",
+          "type": "string"
+        },
+        "trace_id": {
+          "format": "uuid",
+          "title": "Trace Id",
+          "type": "string"
+        },
+        "text": {
+          "title": "Text",
+          "type": "string"
+        },
+        "page_range": {
+          "items": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "title": "Page Range",
+          "type": "array"
+        },
+        "section_hierarchy": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Section Hierarchy",
+          "type": "array"
+        },
+        "trust_score": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Trust Score"
+        },
+        "ocr_engine_provenance": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Ocr Engine Provenance"
+        },
+        "hallucination_risk": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Hallucination Risk"
+        },
+        "chunk_strategy": {
+          "enum": [
+            "by_title",
+            "token",
+            "semantic",
+            "hybrid"
+          ],
+          "title": "Chunk Strategy",
+          "type": "string"
+        },
+        "token_count": {
+          "minimum": 0,
+          "title": "Token Count",
+          "type": "integer"
+        },
+        "source_track": {
+          "enum": [
+            "document",
+            "audio"
+          ],
+          "title": "Source Track",
+          "type": "string"
+        },
+        "audio_fields": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AudioFields"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "chunk_id",
+        "document_id",
+        "trace_id",
+        "text",
+        "page_range",
+        "section_hierarchy",
+        "trust_score",
+        "ocr_engine_provenance",
+        "hallucination_risk",
+        "chunk_strategy",
+        "token_count",
+        "source_track"
+      ],
+      "title": "RAGChunk",
+      "type": "object"
+    }
+  },
+  "additionalProperties": true,
+  "description": "A document's chunk set (section 3.1).",
+  "properties": {
+    "schema_version": {
+      "const": "1.1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "document_id": {
+      "format": "uuid",
+      "title": "Document Id",
+      "type": "string"
+    },
+    "trace_id": {
+      "format": "uuid",
+      "title": "Trace Id",
+      "type": "string"
+    },
+    "source_track": {
+      "enum": [
+        "document",
+        "audio"
+      ],
+      "title": "Source Track",
+      "type": "string"
+    },
+    "chunk_strategy": {
+      "enum": [
+        "by_title",
+        "token",
+        "semantic",
+        "hybrid"
+      ],
+      "title": "Chunk Strategy",
+      "type": "string"
+    },
+    "total_chunks": {
+      "minimum": 0,
+      "title": "Total Chunks",
+      "type": "integer"
+    },
+    "chunks": {
+      "items": {
+        "$ref": "#/$defs/RAGChunk"
+      },
+      "title": "Chunks",
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema_version",
+    "document_id",
+    "trace_id",
+    "source_track",
+    "chunk_strategy",
+    "total_chunks",
+    "chunks"
+  ],
+  "title": "RAGChunkSet",
+  "type": "object"
+}

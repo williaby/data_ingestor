@@ -97,6 +97,14 @@ class ChunkingError(DataIngestorError):
     """Exception raised when document chunking fails."""
 
 
+class UnsupportedDocumentError(ChunkingError):
+    """Exception raised when a document can never be chunked, so retrying it is pointless.
+
+    A plain ``ChunkingError`` may succeed on a later run; this one will not until the document
+    itself, or the chunk contract, changes.
+    """
+
+
 class ConversionError(DataIngestorError):
     """Exception raised when a conversion service call fails."""
 

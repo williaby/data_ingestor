@@ -22,7 +22,7 @@ from types import TracebackType
 from typing import Any, Self
 
 import httpx
-from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
+from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError, field_validator
 
 from data_ingestor.core.config import Settings
 from data_ingestor.core.exceptions import ConfigurationError, DocumentNotFoundError, DocumentSourceError
@@ -52,6 +52,14 @@ _MIME_EXTENSIONS = {
 _FALLBACK_EXTENSION = ".bin"
 
 
+class DocumentRecordError(DocumentSourceError):
+    """The service answered, but with a document record that failed validation.
+
+    Told apart from other failures because the service is reachable and one record is bad, so
+    looking other documents up one by one still works.
+    """
+
+
 class DocumentRecord(BaseModel):
     """One document's metadata as the documents API serves it (the cross-service contract).
 
@@ -76,6 +84,13 @@ class DocumentRecord(BaseModel):
     file_size: int | None = None
     created_at: datetime
     updated_at: datetime
+
+    @field_validator("created_at", "updated_at")
+    @classmethod
+    def _zoned(cls, value: datetime) -> datetime:
+        # A time without a zone is read as UTC. Left as it is, one among zoned ones cannot be
+        # compared or sorted, which would end the whole run with a TypeError.
+        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
     def document_fields(self, sha256: str | None = None) -> dict[str, Any]:
         """Return the document-level fields a chunk set carries.
@@ -302,7 +317,7 @@ class DocumentsApiClient:
         except ValidationError:
             # The validation error would repeat field values, so it is not chained or shown.
             msg = "documents API returned a document record that failed validation"
-            raise DocumentSourceError(msg) from None
+            raise DocumentRecordError(msg) from None
 
     # -- reading documents ---------------------------------------------------------
 

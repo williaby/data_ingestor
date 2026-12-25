@@ -333,7 +333,9 @@ def chunk(
     DATA_INGESTOR_LLC_MANAGER_API_KEY or DATA_INGESTOR_LLC_MANAGER_API_KEY_FILE),
     downloads each file, and chunks it. Every run also checks consent on every
     tax return, whatever ``--updated-since`` says, and rewrites a withdrawn
-    document's chunk set without text. It exits 1 if any document failed.
+    document's chunk set without text. It exits 1 if any document failed, and
+    prints the value to pass as --updated-since next time. A document that can
+    never be chunked is listed as unsupported, which is not a failure.
 
     Example:
         data-ingestor chunk sample.pdf --document-id 0b1c2d3e-4f50-4a61-8b72-93a4b5c6d7e8
@@ -389,9 +391,12 @@ class _FileJob:
 
 def _chunk_one_file(settings: Settings, console: Console, output_dir: Path, job: _FileJob) -> None:
     """Chunk one local file with the labels given on the command line."""
+    from pydantic import ValidationError
+
     from data_ingestor.core.exceptions import ChunkingError
-    from data_ingestor.export import is_tax_return, write_chunk_set
+    from data_ingestor.export import ChunkDirectoryBusyError, chunk_directory_lock, is_tax_return, write_chunk_set
     from data_ingestor.pipeline.chunk_job import build_document_chunk_set, file_sha256
+    from data_ingestor.pipeline.documents_sync import failure_reason
 
     if is_tax_return(job.labels):
         # #CRITICAL: Security: a file labelled as a tax return is never converted here, since this
@@ -414,12 +419,22 @@ def _chunk_one_file(settings: Settings, console: Console, output_dir: Path, job:
             document_fields=document_fields,
             trace_id=job.trace_id,
         )
-        target = write_chunk_set(chunk_set, output_dir, file_mode=int(settings.chunks_file_mode, 8))
-    except (ConversionError, ChunkingError, OSError, ValueError) as exc:
-        console.print(f"[bold red]Error:[/bold red] {exc}")
+        # Locked for the write only: this command reads nothing from the directory, and holding it
+        # while the file converts would turn away a document store run.
+        with chunk_directory_lock(output_dir):
+            target = write_chunk_set(chunk_set, output_dir, file_mode=int(settings.chunks_file_mode, 8))
+    except (ConversionError, ChunkingError, ChunkDirectoryBusyError, OSError, ValueError) as exc:
+        # pydantic's ValidationError is a ValueError whose text repeats the rejected input
+        reason = failure_reason(exc) if isinstance(exc, ValidationError) else str(exc)
+        # escaped: a path with square brackets would be read as markup, and can fail to print
+        console.print(f"[bold red]Error:[/bold red] {escape(reason)}")
+        sys.exit(1)
+    except Exception as exc:
+        # A converter or chunker library error can quote document text, so only its type is shown.
+        console.print(f"[bold red]Error:[/bold red] {failure_reason(exc)}")
         sys.exit(1)
 
-    console.print(f"[bold green]Wrote {chunk_set['total_chunks']} chunks:[/bold green] {target}")
+    console.print(f"[bold green]Wrote {chunk_set['total_chunks']} chunks:[/bold green] {escape(str(target))}")
 
 
 def _chunk_from_llc_manager(
@@ -430,36 +445,53 @@ def _chunk_from_llc_manager(
 ) -> None:
     """Chunk the documents the document store lists, then report by document ID."""
     from data_ingestor.core.exceptions import ConfigurationError, DocumentSourceError
-    from data_ingestor.pipeline.documents_sync import sync_documents
+    from data_ingestor.export import ChunkDirectoryBusyError
+    from data_ingestor.pipeline.documents_sync import failure_reason, sync_documents
     from data_ingestor.sources import DocumentsApiClient
 
     try:
-        with DocumentsApiClient.from_settings(settings) as client:
-            report = sync_documents(client, settings, output_dir, updated_since=updated_since)
-    except (ConfigurationError, DocumentSourceError) as exc:
-        console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}")
+        client = DocumentsApiClient.from_settings(settings)
+    except ConfigurationError as exc:
+        console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}", soft_wrap=True)
+        sys.exit(1)
+    except OSError as exc:
+        # the TLS trust store (SSL_CERT_FILE and the like) is read here
+        reason = escape(failure_reason(exc))
+        console.print(f"[bold red]Error:[/bold red] cannot set up the documents API client: {reason}", soft_wrap=True)
         sys.exit(1)
 
+    try:
+        with client:
+            report = sync_documents(client, settings, output_dir, updated_since=updated_since)
+    except (DocumentSourceError, ChunkDirectoryBusyError) as exc:
+        console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}", soft_wrap=True)
+        sys.exit(1)
+    except OSError as exc:
+        # Per-document file errors are in the report; this is the directory or its lock.
+        console.print(
+            f"[bold red]Error:[/bold red] cannot use the chunk directory (check who owns it and its .chunk.lock): "
+            f"{escape(failure_reason(exc))}",
+            soft_wrap=True,
+        )
+        sys.exit(1)
+
+    for document_id, reason in report.unsupported:
+        console.print(f"[bold yellow]Unsupported[/bold yellow] {document_id}: {escape(reason)}", soft_wrap=True)
     for document_id, reason in report.failed:
         console.print(f"[bold red]Failed[/bold red] {document_id}: {escape(reason)}", soft_wrap=True)
     newest = report.newest_updated_at.isoformat() if report.newest_updated_at else "none"
     console.print(
         f"Chunked {len(report.chunked)}, withdrawn {len(report.withdrawn)}, "
-        f"skipped {len(report.skipped)}, unchanged {len(report.unchanged)}, failed {len(report.failed)}",
+        f"skipped {len(report.skipped)}, unchanged {len(report.unchanged)}, "
+        f"unsupported {len(report.unsupported)}, failed {len(report.failed)}",
         soft_wrap=True,
     )
     console.print(f"Newest updated_at listed: {newest}", soft_wrap=True)
-    if report.newest_updated_at is not None:
-        # The service stamps updated_at when its transaction starts, so a row can commit after a
-        # later one was listed; the next --updated-since must reach back past that.
-        # #ASSUME: no documents-API transaction outlasts 5 minutes
-        # #VERIFY: confirm the longest write transaction with the llc-manager owner; a longer one
-        # needs a wider overlap than the 5 minutes printed here
-        console.print(
-            "For the next --updated-since, pass a value at least 5 minutes earlier than this "
-            "(a document that committed late can carry an earlier updated_at).",
-            soft_wrap=True,
-        )
+    # Safe to pass as it stands, after a failed run too: it already overlaps the newest value by the
+    # margin a late commit needs, and it does not pass a failed document.
+    mark = report.next_updated_since
+    advice = mark.isoformat() if mark else "none (run without --updated-since)"
+    console.print(f"Next --updated-since: {advice}", soft_wrap=True)
     if not report.ok:
         sys.exit(1)
 

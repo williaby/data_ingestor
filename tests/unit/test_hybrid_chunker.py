@@ -18,7 +18,7 @@ from data_ingestor import chunking
 from data_ingestor.chunking import DocumentChunker, HybridDocumentChunker, hybrid_chunker, load_tokenizer
 from data_ingestor.conversion import DOCLING_JSON_KEY, docling_json_to_document
 from data_ingestor.core.config import Settings
-from data_ingestor.core.exceptions import ChunkingError
+from data_ingestor.core.exceptions import ChunkingError, UnsupportedDocumentError
 from data_ingestor.core.models import Document, DocumentFormat
 from tests.docling_fixtures import (
     WordTokenizer,
@@ -91,6 +91,13 @@ def test_chunk_without_page_provenance_is_an_error() -> None:
     chunker = HybridDocumentChunker(WordTokenizer())
     with pytest.raises(ChunkingError):
         chunker.chunk_document(document)
+
+
+def test_tree_without_any_page_is_unsupported_not_retryable() -> None:
+    """Text and DOCX sources have no pages: they can never be chunked, however often they are retried."""
+    document = _document(build_sample_docling_json(with_pages=False))
+    with pytest.raises(UnsupportedDocumentError, match="no page numbers"):
+        HybridDocumentChunker(WordTokenizer()).chunk_document(document)
 
 
 def test_chunks_carry_required_metadata() -> None:
