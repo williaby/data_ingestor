@@ -1,5 +1,8 @@
 # Multimodal RAG: Comparison Analysis
 
+> **Superseded.** Embedding, vector stores and retrieval are out of scope for this repository. Do not send the
+> documents this project handles to the hosted model APIs described here. See [PROJECT_PLAN.md](PROJECT_PLAN.md).
+
 **Document**: Comparison of Alejandro AO's Multimodal RAG Approach vs. Current Implementation
 **Date**: 2025-11-03
 **Author**: Byron Williams

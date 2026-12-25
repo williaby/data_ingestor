@@ -1,5 +1,8 @@
 # Two-Tier Testing Strategy
 
+> **Partly out of date.** Test counts and timings are from 2025. The `ci.yml` workflow does not install Marker, so it
+> does not run the tests that need it. Run `make help` for the current test targets.
+
 This project uses a **two-tier testing strategy** to balance fast local development with comprehensive CI/PR validation.
 
 ## Overview

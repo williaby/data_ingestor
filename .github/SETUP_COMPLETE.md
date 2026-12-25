@@ -1,5 +1,7 @@
 # .github Setup Complete
 
+> **Superseded.** A record of the first `.github` setup on 2025-11-03. The files have changed since.
+
 **Date:** 2025-11-03
 **Project:** data_ingestor - Enhanced PDF/Document Parsing System
 **Status:** ✅ Phase 1 & Phase 2 Complete

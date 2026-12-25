@@ -18,8 +18,6 @@ install: ## Install dependencies with uv
 
 setup: install ## Complete development setup
 	$(UV) run pre-commit install
-	./scripts/generate_requirements.sh
-	$(UV) run python src/utils/encryption.py
 	@echo "Development environment ready!"
 
 test: ## Run tests with coverage (parallelized)
@@ -28,26 +26,26 @@ test: ## Run tests with coverage (parallelized)
 test-serial: ## Run tests without parallelization (for debugging)
 	$(UV) run pytest -v --cov=src --cov-report=html --cov-report=term-missing
 
-test-fast: ## Run fast tests for development (< 10 seconds, parallelized)
-	$(UV) run pytest tests/unit/ -m "not slow and not performance and not stress" -n auto --maxfail=3 --tb=short
+test-fast: ## Run all tests except integration, performance and slow ones (parallelized)
+	$(UV) run pytest tests/ --ignore=tests/integration --ignore=tests/performance -m "not slow" -n auto --maxfail=3 --tb=short
 
 test-integration: ## Run integration tests (parallelized, excludes slow)
 	$(UV) run pytest tests/integration/ -m "not slow and not performance" -n auto -v
 
 test-integration-all: ## Run ALL integration tests (includes slow tests)
-	$(UV) run pytest tests/integration/ -n auto -v
+	$(UV) run pytest tests/integration/ -m "" -n auto -v
 
-test-pre-commit: ## Run pre-commit validation tests (< 30 seconds, parallelized)
-	$(UV) run pytest tests/unit/ tests/integration/ -m "not slow and not performance and not stress and not contract" -n auto --maxfail=5
+test-pre-commit: ## Run all tests except slow, performance and contract ones, stop after 5 failures
+	$(UV) run pytest tests/ -m "not slow and not performance and not stress and not contract" -n auto --maxfail=5
 
-test-pr: ## Run PR validation tests (< 2 minutes, parallelized)
+test-pr: ## Run PR validation tests: all except slow and performance, stop after 10 failures
 	$(UV) run pytest -m "not slow and not performance and not stress" -n auto --maxfail=10
 
 test-performance: ## Run performance tests only
 	$(UV) run pytest tests/performance/ -m "performance or stress" --tb=line
 
-test-smoke: ## Run smoke tests for basic functionality
-	$(UV) run pytest tests/unit/ -m "smoke or fast" -n auto --maxfail=1 -x
+test-smoke: ## Run a small set of tests: CLI, router, chunk job and chunk set
+	$(UV) run pytest tests/test_cli.py tests/test_router.py tests/unit/test_chunk_job.py tests/unit/test_chunk_set.py -n auto -x
 
 test-with-timing: ## Run tests with detailed timing analysis (serial for accurate timing)
 	$(UV) run pytest --durations=20 --tb=short

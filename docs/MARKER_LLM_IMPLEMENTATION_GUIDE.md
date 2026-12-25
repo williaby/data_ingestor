@@ -1,5 +1,10 @@
 # Marker LLM Implementation Guide
 
+> **Out of date. Do not follow this document.** Marker's LLM mode now uses only a server on the same machine. With
+> `MARKER_USE_LLM=true` and any other `MARKER_LLM_BASE_URL`, such as OpenRouter, Marker is not used. Do not send
+> the documents this project handles to a hosted service. Use [the README](../README.md) instead. The scripts it
+> names do not exist.
+
 ## Overview
 
 This guide provides step-by-step instructions for implementing LLM-enhanced PDF extraction in your data_ingestor project using Marker and OpenRouter.

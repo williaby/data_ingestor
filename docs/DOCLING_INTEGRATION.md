@@ -1,5 +1,8 @@
 # Docling Integration Specification
 
+> **Superseded design.** What was built is a client for docling-serve (see the note below). Word files have no page
+> numbers and cannot be chunked. See [PROJECT_PLAN.md](PROJECT_PLAN.md).
+
 **Document**: Technical specification for Docling parser integration
 **Date**: 2025-11-03
 **Author**: Byron Williams

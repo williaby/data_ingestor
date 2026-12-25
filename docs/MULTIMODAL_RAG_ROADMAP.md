@@ -1,5 +1,8 @@
 # Multimodal RAG Implementation Roadmap
 
+> **Superseded.** Embedding, vector stores and retrieval are out of scope for this repository. Do not send the
+> documents this project handles to the hosted model APIs described here. See [PROJECT_PLAN.md](PROJECT_PLAN.md).
+
 **Document**: Implementation guide for multimodal RAG capabilities
 **Date**: 2025-11-03
 **Author**: Byron Williams
