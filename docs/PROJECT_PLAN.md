@@ -42,6 +42,7 @@ this role and are not on the Chunk path. Whether they stay is not decided here.
   is refused and nothing is written.
 - Splits along the document structure under a token cap: `chunk_max_tokens` (512), counted with the Hugging Face
   tokenizer named by `chunk_tokenizer` (`Qwen/Qwen3-Embedding-0.6B`). A table that is split repeats its header row.
+  Where one row is too long for the cap, each value is written with its row and column names instead.
 - Gives each chunk a page range, a heading path, a cl100k_base token count and the document's labels.
 - Checks the set against the contract model, then writes it atomically.
 - Always writes `consent_on_file` as false, and refuses a file labelled as a tax return. Use it on made-up
@@ -109,7 +110,8 @@ this role and are not on the Chunk path. Whether they stay is not decided here.
 
 ### Benchmarks
 
-- They have not been run on the real DocLayNet data. With `pymupdf4llm` no layout quality is measured.
+- They have not been run on the real DocLayNet data. With `pymupdf4llm` or `marker` no layout quality is
+  measured.
 
 ## 5. Roadmap, in priority order
 
@@ -155,7 +157,8 @@ gap is in the DOM design.
 5. Should invisible PDF text stay in the output of `process`?
 6. `pillow` is held at 10.4.0 because every release has advisory GHSA-rr9w-vmjp-9cg9 and the dependency review
    gate rejects a change to such a package. Exempt the advisory, or wait for a fix?
-7. The release workflow publishes to PyPI as `data-ingestor`. A different project already uses that name there.
+7. The release workflow is set up to publish to PyPI as `data-ingestor`. A different project already uses that name
+   there.
 8. `CODEOWNERS` names the account `Byron`, while the repository belongs to `williaby`. Confirm which is right.
 9. Older open pull requests need a keep or close decision. One of them, 30, adds a REST API, which is out of
    scope.

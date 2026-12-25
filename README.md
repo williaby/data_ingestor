@@ -62,7 +62,8 @@ With `--from-llc-manager`:
   `DATA_INGESTOR_LLC_MANAGER_API_KEY` or `DATA_INGESTOR_LLC_MANAGER_API_KEY_FILE`.
 - Every run also checks consent on every tax return, whatever `--updated-since` says, and rewrites the chunk set of
   a withdrawn or deleted tax return without text.
-- Exit status 1 means at least one document failed. A document with no page numbers is listed as unsupported, not
+- Exit status 1 means a document failed, or the run could not do its work (for example a missing setting, a listing
+  that could not be read, or a busy output directory). A document with no page numbers is listed as unsupported, not
   failed.
 - Only one run can use an output directory at a time; a second one exits 1. The lock does not reach across hosts,
   so schedule a single job for a directory that hosts share. The lock file (`.chunk.lock`) is open to its owner
@@ -113,8 +114,9 @@ Parsers are tried in priority order (lower number first) until one succeeds.
 A result that needs review (for example, pages with no extracted text) is reported with a warning and still exits 0.
 
 Marker's optional LLM mode needs `MARKER_USE_LLM=true`, a server on the same machine in `MARKER_LLM_BASE_URL`, and
-`OPENROUTER_API_KEY` set to that server's key (any value if it needs none). With any other host Marker is not used,
-so document text does not leave the machine. `process` and `health` then run the PyMuPDF parsers without saying why.
+`OPENROUTER_API_KEY` set to that server's key (any value if it needs none). Set these in the environment: they are
+not read from `.env`. With any other host Marker is not used, so document text does not leave the machine. `process`
+and `health` then run the PyMuPDF parsers without saying why.
 
 ## Python API
 
@@ -170,7 +172,10 @@ json_data, markdown = exporter.export(document, OutputFormat.BOTH)
 runs it with a read-only root filesystem. The Build Chunk Image workflow runs on each push to `main` that changes
 the image inputs: it pushes `ghcr.io/williaby/data-ingestor` by digest, smoke-tests the pulled image, signs it with
 cosign, and only then adds the tags. Pin a deployment to the digest the workflow summary prints (the `sha-` tag is
-a lookup aid). The job needs a reachable docling-serve and a writable chunk directory mounted at `/data/chunks`.
+a lookup aid). The job needs a reachable docling-serve and a chunk directory mounted at `/data/chunks` that UID
+65532 can write. It downloads the chunk tokenizer and the `cl100k_base` vocabulary when they are not cached. To keep
+them between runs, or to run without those downloads, mount a cache that an earlier run filled, set `HF_HOME` and
+`TIKTOKEN_CACHE_DIR` to directories in it, and set `HF_HUB_OFFLINE=1` on a host that cannot reach Hugging Face.
 
 `docker compose build` (see `make dev`) builds a separate local image, `data-ingestor:dev`, from the general
 `Dockerfile`. It is not the published image.

@@ -58,7 +58,8 @@ dataset named with `-d` cannot run, or if any parser succeeded on no document.
 
 - DocLayNet itself has no reading order, so its runs report `layout_f1` only.
 - `layout_f1` is not mAP: the parsers give no confidence scores to rank by.
-- `pymupdf4llm` gives no boxes, so only its parse time and success rate are recorded. The command says so.
+- `pymupdf4llm` and `marker` give no boxes, so only their parse time and success rate are recorded. The command says
+  so.
 - Parse time covers the parser alone and is averaged over successful documents.
 - A page the parser fails on or reads nothing from, such as a picture with no text layer, is a failed document
   that scores 0 in `layout_f1` for a parser with boxes.

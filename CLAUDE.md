@@ -177,7 +177,7 @@ make test-smoke
 
 # Alternative: nox sessions (cross-version testing)
 nox -s tests              # Full suite on Python 3.11, 3.12
-nox -s unit               # Unit tests only
+nox -s unit               # All tests except those marked slow, integration or another layer
 nox -s integration -- --cov-fail-under=0  # Integration tests (alone they are below the 70% coverage floor)
 ```
 

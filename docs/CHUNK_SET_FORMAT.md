@@ -53,7 +53,7 @@ The set also has the eight document fields in section 4.
 | `ocr_engine_provenance` | string or null | Always null: not scored |
 | `hallucination_risk` | number or null | Always null: not scored |
 | `chunk_strategy` | string | Always `"hybrid"` |
-| `token_count` | integer | Tokens of `text` in the `cl100k_base` encoding |
+| `token_count` | integer | Tokens of `text` in `cl100k_base`. The cap uses the chunk tokenizer, so this can exceed it |
 | `source_track` | string | Always `"document"` |
 
 Each chunk also has the eight document fields in section 4, with the same values as the set.
@@ -77,7 +77,8 @@ The contract does not name these. They are on the set and on every chunk.
 | `sha256` | string | SHA-256 of the file that was converted |
 
 `document_type`, `category`, `title` and `document_date` can be null when the single-file command is run without
-the matching option. In a set with no chunks, `entity_id` and `sha256` can be null too.
+the matching option. `document_date` is also null when the store record has none. In a set with no chunks,
+`entity_id` and `sha256` can be null too.
 
 `consent_on_file` matters for tax returns only. A tax return is a document whose category is `Tax Returns` (or
 `Tax Return`) or whose document type is `tax return` or `tax election`, ignoring case and reading `-` and `_` as
@@ -95,8 +96,8 @@ conversion never produces one: a conversion that yields no chunks is refused and
 | A tax return was deleted from the store | false | From the old file |
 | The document can no longer be chunked, and the old text is out of date | As in the record | From the current record |
 
-If the old file of a deleted tax return was not valid JSON, the document fields are null and `is_confidential` is
-true.
+A deleted document whose old file is not valid JSON is handled as a deleted tax return, because nothing says it was
+not one. The new set then has null document fields and `is_confidential` true.
 
 The third case covers a document that now has no page numbers (for example a PDF replaced by a Word file) when its
 file, entity or confidentiality flag has changed, when a tax return has lost consent, or when the old file is not
@@ -109,7 +110,7 @@ on many sets that have chunks.
 ## 6. Reading a set that has chunks
 
 - **Replace, do not merge.** Drop everything held for the `document_id` and load the file. Chunk text, the number of
-  chunks and the IDs all change when a document or the chunker changes.
+  chunks and the IDs can all change when a document or the chunker changes.
 - **Do not skip a chunk because its `chunk_id` is known.** The ID covers the document, position and text only.
   `entity_id`, `is_confidential`, `category`, `title` and the other document fields can change while it stays the
   same.
@@ -118,8 +119,10 @@ on many sets that have chunks.
 ## 7. What a reader is not told
 
 - A document that is not a tax return and is deleted from the store keeps its chunk set, unchanged, with its text.
-- A run that fails for a document leaves the old file as it was. `sha256` shows which version of the file it came
-  from.
+- A run that fails for a document leaves the old file as it was, old labels included: a new `entity_id`,
+  `is_confidential` or `category` does not reach the reader until a later run gets through that document. Withdrawn
+  consent is applied before any conversion, so a failed conversion does not delay it. `sha256` shows which version of
+  the file the text came from.
 - Consent withdrawal and tax return deletion reach the directory only when `chunk --from-llc-manager` next runs.
 
 ## 8. Checking a file
