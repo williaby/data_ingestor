@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+import os
 import subprocess
 import sys
 import time
@@ -35,6 +36,7 @@ from data_ingestor.export import (
     withdraw_stored_chunk_set,
     write_chunk_set,
 )
+from data_ingestor.export.chunk_set import LOCK_FILE_NAME
 from tests.docling_fixtures import WordTokenizer, build_sample_docling_json
 
 pytestmark = pytest.mark.unit
@@ -459,8 +461,9 @@ def test_cli_chunk_does_not_show_the_input_a_validation_error_quotes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # pydantic's error is a ValueError, and its text repeats the rejected value
+    number = TypeAdapter(int)
     with pytest.raises(ValidationError) as raised:
-        TypeAdapter(int).validate_python("see [1] ZEBRA-PRIVATE-SENTENCE")
+        number.validate_python("see [1] ZEBRA-PRIVATE-SENTENCE")
     _patch_pipeline(monkeypatch, _fake_client(error=raised.value))
     out = tmp_path / "out"
     result = CliRunner().invoke(cli, _chunk_args(_source(tmp_path), "--output-dir", str(out)))
@@ -1016,6 +1019,17 @@ def test_a_second_lock_on_the_chunk_directory_is_refused_until_the_first_is_rele
         assert list(out.glob("*.json")) == []
     with chunk_directory_lock(out):
         pass
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_other_users_cannot_open_the_lock_file(tmp_path: Path) -> None:
+    # anyone who can open the file can take the lock and turn every run away
+    previous = os.umask(0)
+    try:
+        with chunk_directory_lock(tmp_path):
+            assert (tmp_path / LOCK_FILE_NAME).stat().st_mode & 0o007 == 0
+    finally:
+        os.umask(previous)
 
 
 def test_a_killed_run_leaves_no_stale_lock(tmp_path: Path) -> None:

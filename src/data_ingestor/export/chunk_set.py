@@ -98,10 +98,11 @@ def _unlock(fd: int) -> None:
 
 
 def _open_lock_file(path: Path) -> int:
+    # Closed to other users: anyone who can open the file can take the lock and turn runs away.
     try:
-        return os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+        return os.open(path, os.O_RDWR | os.O_CREAT, 0o640)
     except PermissionError:
-        # Another user created it. A lock on a local filesystem needs no write access.
+        # Another user in the group created it. A lock on a local filesystem needs no write access.
         return os.open(path, os.O_RDONLY)
 
 

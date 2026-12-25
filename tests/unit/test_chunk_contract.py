@@ -119,8 +119,9 @@ def test_the_error_never_quotes_document_text() -> None:
 
 
 def test_build_chunk_set_applies_the_checks() -> None:
+    chunks = [_chunk(DOC_TEXT, 1)]
     with pytest.raises(ChunkingError, match="chunk_strategy"):
-        build_chunk_set(DOC_ID, [_chunk(DOC_TEXT, 1)], "sliding", document_fields=DOC_FIELDS)
+        build_chunk_set(DOC_ID, chunks, "sliding", document_fields=DOC_FIELDS)
 
 
 def test_the_published_schema_is_current() -> None:
