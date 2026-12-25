@@ -242,36 +242,12 @@ class TestCLIBenchmarkCommand:
         # May fail if config file is missing
         assert result.exit_code in [0, 1]
 
-    @patch("data_ingestor.cli.main.BenchmarkOrchestrator")
-    def test_benchmark_command_with_workers(
-        self,
-        mock_orchestrator_class: Mock,
-        tmp_path: Path,
-    ) -> None:
-        """Test benchmark command with custom workers."""
-        mock_orchestrator = Mock()
-        mock_orchestrator.run.return_value = {"metadata": {}, "datasets": {}, "overall": {}}
-        mock_orchestrator_class.return_value = mock_orchestrator
+    def test_benchmark_has_no_workers_option(self) -> None:
+        """--workers never ran anything in parallel, so it is gone rather than ignored."""
+        result = CliRunner().invoke(cli, ["benchmark", "-w", "8"])
 
-        runner = CliRunner()
-
-        result = runner.invoke(
-            cli,
-            [
-                "benchmark",
-                "-d",
-                "doclaynet",
-                "-p",
-                "pymupdf",
-                "-w",
-                "8",
-                "-o",
-                str(tmp_path / "results.json"),
-            ],
-        )
-
-        # Test CLI invocation
-        assert result.exit_code in [0, 1]
+        assert result.exit_code == 2
+        assert "No such option" in result.output
 
     @patch("data_ingestor.cli.main.BenchmarkOrchestrator")
     def test_benchmark_command_multiple_datasets(

@@ -5,11 +5,14 @@ Tests BenchmarkRunner, BenchmarkOrchestrator, and BenchmarkReporter
 with extensive coverage of error paths, edge cases, and branch coverage.
 """
 
+import csv
 import json
+import time
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock
 
+import pymupdf
 import pytest
 
 from data_ingestor.benchmarking.orchestrator import (
@@ -18,7 +21,17 @@ from data_ingestor.benchmarking.orchestrator import (
 )
 from data_ingestor.benchmarking.reporter import BenchmarkReporter
 from data_ingestor.benchmarking.runner import BenchmarkRunner
+from data_ingestor.core.models import ParserResult
+from data_ingestor.evaluation.doclaynet_evaluator import DocLayNetEvaluator
 from data_ingestor.evaluation.models import EvaluationResult
+
+
+def _write_pdf(path: Path, text: str) -> None:
+    """Write a one-page PDF holding one line of text."""
+    pdf = pymupdf.open()
+    pdf.new_page().insert_text((72, 100), text)
+    pdf.save(path)
+    pdf.close()
 
 
 @pytest.mark.unit
@@ -37,7 +50,7 @@ class TestBenchmarkRunnerExtended:
 
     def test_run_batch_with_sample_documents(self, tmp_path: Path) -> None:
         """Test run_batch with sample PDF documents."""
-        runner = BenchmarkRunner(workers=2, batch_size=10)
+        runner = BenchmarkRunner()
 
         # Create a sample PDF file
         pdf_file = tmp_path / "test.pdf"
@@ -128,30 +141,74 @@ class TestBenchmarkRunnerExtended:
         assert results[0].error is not None
         assert len(results[0].error) > 0
 
-    def test_run_batch_parallel_fallback_warning(
-        self,
-        tmp_path: Path,
-        caplog,
-    ) -> None:
-        """Test run_batch_parallel shows fallback warning."""
-        runner = BenchmarkRunner()
+    def test_identical_documents_are_each_parsed(self, tmp_path: Path) -> None:
+        """A byte-identical copy must be parsed again, not scored as an empty duplicate."""
+        first = tmp_path / "first.pdf"
+        _write_pdf(first, "The same page in two files")
+        second = tmp_path / "second.pdf"
+        second.write_bytes(first.read_bytes())
 
-        pdf_file = tmp_path / "test.pdf"
-        pdf_file.write_bytes(b"%PDF-1.4\n")
+        parsed: list[list[str]] = []
 
-        mock_evaluator = Mock()
-        mock_evaluator.dataset_name = "test"
+        def evaluate(predicted, _ground_truth):
+            parsed.append([element.content for element in predicted.elements])
+            return EvaluationResult(document_id=predicted.metadata["doc_id"], dataset="test")
 
-        # Call parallel method - should warn and fallback
-        with caplog.at_level("WARNING"):
-            runner.run_batch_parallel(
-                document_files=[pdf_file],
-                parser_name="pymupdf",
-                evaluator=mock_evaluator,
-            )
+        evaluator = Mock()
+        evaluator.dataset_name = "test"
+        evaluator.load_ground_truth.return_value = {"layout": {}}
+        evaluator.evaluate_document.side_effect = evaluate
 
-        # Should log warning about parallel processing not implemented
-        assert any("Parallel processing not yet implemented" in record.message for record in caplog.records)
+        BenchmarkRunner().run_batch([first, second], "pymupdf", evaluator)
+
+        assert parsed == [["The same page in two files"], ["The same page in two files"]]
+
+    def test_low_resolution_image_does_not_cost_the_page_its_text(self, tmp_path: Path) -> None:
+        """The benchmark measures the parser on the PDF as it is, a small picture and all."""
+        path = tmp_path / "logo.pdf"
+        pdf = pymupdf.open()
+        page = pdf.new_page()
+        page.insert_text((72, 100), "Text beside a small logo")
+        logo = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 40))
+        page.insert_image(pymupdf.Rect(400, 600, 480, 680), pixmap=logo)  # 36 DPI
+        pdf.save(path)
+        pdf.close()
+
+        parsed: list[tuple[str, list[str]]] = []
+
+        def evaluate(predicted, _ground_truth):
+            parsed.append((predicted.source_path, [element.content for element in predicted.elements]))
+            return EvaluationResult(document_id="logo", dataset="test")
+
+        evaluator = Mock()
+        evaluator.dataset_name = "test"
+        evaluator.load_ground_truth.return_value = {"layout": {}}
+        evaluator.evaluate_document.side_effect = evaluate
+
+        BenchmarkRunner().run_batch([path], "pymupdf", evaluator)
+
+        assert parsed == [(str(path), ["Text beside a small logo"])]
+
+    def test_processing_time_is_the_parse_time_alone(self, tmp_path: Path) -> None:
+        """Loading ground truth and scoring are timed separately from parsing."""
+        document = Mock()
+        parse_result = ParserResult(success=True, parser_name="PyMuPDFParser", processing_time=1.25)
+        router = Mock()
+        router.process_document.return_value = (document, parse_result)
+
+        def slow_ground_truth(_doc_id):
+            time.sleep(0.05)
+            return {"layout": {}}
+
+        evaluator = Mock()
+        evaluator.dataset_name = "test"
+        evaluator.load_ground_truth.side_effect = slow_ground_truth
+        evaluator.evaluate_document.return_value = EvaluationResult(document_id="test", dataset="test")
+
+        result = BenchmarkRunner()._process_document(tmp_path / "test.pdf", "pymupdf", evaluator, router)
+
+        assert result.processing_time == 1.25
+        assert 0.05 <= result.evaluation_time < 1.0
 
     def test_process_document_success(self, tmp_path: Path) -> None:
         """Test _process_document with successful parsing."""
@@ -543,33 +600,6 @@ datasets:
 class TestBenchmarkConfigExtended:
     """Extended tests for BenchmarkConfig validation."""
 
-    def test_config_validation_invalid_workers(self) -> None:
-        """Test config raises error for invalid workers."""
-        with pytest.raises(ValueError, match="Workers must be >= 1"):
-            BenchmarkConfig(
-                datasets=["test"],
-                parsers=["pymupdf"],
-                workers=0,
-            )
-
-    def test_config_validation_invalid_batch_size(self) -> None:
-        """Test config raises error for invalid batch size."""
-        with pytest.raises(ValueError, match="Batch size must be >= 1"):
-            BenchmarkConfig(
-                datasets=["test"],
-                parsers=["pymupdf"],
-                batch_size=0,
-            )
-
-    def test_config_validation_invalid_timeout(self) -> None:
-        """Test config raises error for invalid timeout."""
-        with pytest.raises(ValueError, match="Timeout must be >= 1"):
-            BenchmarkConfig(
-                datasets=["test"],
-                parsers=["pymupdf"],
-                timeout_per_doc=0,
-            )
-
     def test_config_creates_output_directory(self, tmp_path: Path) -> None:
         """Test config creates output directory if it doesn't exist."""
         output_dir = tmp_path / "new_output_dir"
@@ -701,6 +731,30 @@ class TestBenchmarkReporterExtended:
         assert "mean_cer" in csv_content
         assert "std_cer" in csv_content
 
+    def test_reporter_csv_when_parsers_report_different_metrics(self, tmp_path: Path) -> None:
+        """The first parser's columns must not limit the others'."""
+
+        def parser_data(mean_metrics: dict) -> dict:
+            return {"aggregated": {"total_documents": 1, "mean_metrics": mean_metrics}}
+
+        results = {
+            "datasets": {
+                "doclaynet": {
+                    "parsers": {
+                        "pymupdf4llm": parser_data({}),
+                        "pymupdf": parser_data({"layout_f1": 0.5}),
+                    },
+                },
+            },
+        }
+        output_file = tmp_path / "metrics.csv"
+
+        BenchmarkReporter(results).generate_csv(output_file)
+
+        with output_file.open(newline="") as f:
+            rows = list(csv.DictReader(f))
+        assert [(row["parser"], row["mean_layout_f1"]) for row in rows] == [("pymupdf4llm", ""), ("pymupdf", "0.5")]
+
     def test_reporter_csv_empty_results(self, tmp_path: Path) -> None:
         """Test CSV generation with empty results."""
         results = {
@@ -765,3 +819,74 @@ class TestBenchmarkReporterExtended:
         assert "950" in html_content  # successful
         assert "50" in html_content  # failed
         assert "95" in html_content or "95.0%" in html_content  # success rate
+
+
+@pytest.mark.unit
+class TestBenchmarkPagesWithNothingExtracted:
+    """A page nothing is read from is a miss, not a page to leave out of the average."""
+
+    @staticmethod
+    def _dataset(tmp_path: Path) -> tuple[list[Path], Path]:
+        """One page with a text layer and one that is only a picture, each annotated with one region."""
+        documents, coco = tmp_path / "PDF", tmp_path / "COCO"
+        documents.mkdir()
+        coco.mkdir()
+        with pymupdf.open() as pdf:
+            pdf.new_page(width=612, height=792).insert_text((72, 100), "Made-up body text")
+            pdf.save(documents / "text.pdf")
+        picture = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 60, 80), False)
+        picture.clear_with(200)
+        with pymupdf.open() as pdf:
+            page = pdf.new_page(width=612, height=792)
+            page.insert_image(page.rect, pixmap=picture)
+            pdf.save(documents / "picture.pdf")
+        with pymupdf.open(documents / "text.pdf") as pdf:
+            x0, y0, x1, y1 = pdf[0].get_text("blocks")[0][:4]
+        images = [
+            {"id": number, "file_name": f"{name}.png", "width": 612, "height": 792}
+            for number, name in enumerate(["text", "picture"], start=1)
+        ]
+        annotations = [
+            {"id": 1, "image_id": 1, "category_id": 1, "bbox": [x0, y0, x1 - x0, y1 - y0]},
+            {"id": 2, "image_id": 2, "category_id": 1, "bbox": [0, 0, 612, 792]},
+        ]
+        categories = [{"id": 1, "name": "Text"}]
+        (coco / "val.json").write_text(
+            json.dumps({"images": images, "annotations": annotations, "categories": categories}),
+        )
+        return [documents / "text.pdf", documents / "picture.pdf"], coco
+
+    def test_it_fails_and_scores_zero_in_the_layout_mean(self, tmp_path: Path) -> None:
+        documents, coco = self._dataset(tmp_path)
+        evaluator = DocLayNetEvaluator(coco, coco_dir=coco)
+
+        results = BenchmarkRunner().run_batch(documents, "pymupdf", evaluator)
+        aggregated = evaluator.aggregate_results(results)
+
+        assert [r.success for r in results] == [True, False]
+        assert "needs OCR" in (results[1].error or "")
+        assert results[1].get_metric("layout_f1").value == 0.0
+        assert aggregated.successful_documents == 1
+        assert aggregated.mean_metrics["layout_f1"] == 0.5
+
+    def test_a_parser_without_boxes_is_given_no_layout_score_for_it(self, tmp_path: Path) -> None:
+        documents, coco = self._dataset(tmp_path)
+
+        results = BenchmarkRunner().run_batch(documents, "pymupdf4llm", DocLayNetEvaluator(coco, coco_dir=coco))
+
+        assert [r.success for r in results] == [True, False]
+        assert results[1].metrics == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", ["plain.json", "results/nested.json"])
+def test_results_are_saved_wherever_the_output_name_points(tmp_path: Path, monkeypatch, name: str) -> None:
+    """A path, as the report examples write it, must not throw a finished run away."""
+    monkeypatch.chdir(tmp_path)
+    orchestrator = BenchmarkOrchestrator(datasets=["doclaynet"], parsers=["pymupdf"], output_dir="out")
+
+    saved = orchestrator.save_results({"overall": {}}, name)
+
+    expected = tmp_path / ("out/plain.json" if name == "plain.json" else "results/nested.json")
+    assert saved.resolve() == expected
+    assert json.loads(expected.read_text()) == {"overall": {}}

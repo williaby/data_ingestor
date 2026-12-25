@@ -16,8 +16,6 @@ class MetricType(str, Enum):
 
     # Text fidelity metrics
     CER = "character_error_rate"  # Character Error Rate
-    BLEU = "bleu_score"  # BLEU score
-    CHRF = "chrf_score"  # Character n-gram F-score
 
     # Structure metrics
     SECTION_F1 = "section_f1"  # Section detection F1
@@ -26,16 +24,23 @@ class MetricType(str, Enum):
     KENDALL_TAU = "kendall_tau"  # Rank correlation
 
     # Layout metrics
-    MAP = "mean_average_precision"  # mAP for layout classes
     LAYOUT_F1 = "layout_f1"  # Layout detection F1
-
-    # Table metrics
-    TEDS = "tree_edit_distance"  # Tree Edit Distance Score
-    CELL_MATCH = "cell_exact_match"  # Cell exact match
-    HEADER_F1 = "header_f1"  # Header F1 score
 
     # Overall quality
     QUALITY_SCORE = "quality_score"  # Overall quality (0.0-1.0)
+
+
+# Valid range of each metric; None means no upper bound (CER exceeds 1 when there are many insertions).
+# Names not listed here may not be negative.
+METRIC_RANGES: dict[str, tuple[float, float | None]] = {
+    MetricType.CER: (0.0, None),
+    MetricType.SECTION_F1: (0.0, 1.0),
+    MetricType.LIST_F1: (0.0, 1.0),
+    MetricType.READING_ORDER_F1: (0.0, 1.0),
+    MetricType.KENDALL_TAU: (-1.0, 1.0),
+    MetricType.LAYOUT_F1: (0.0, 1.0),
+    MetricType.QUALITY_SCORE: (0.0, 1.0),
+}
 
 
 @dataclass
@@ -56,9 +61,12 @@ class MetricScore:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
-        """Validate metric score."""
-        if self.value < 0:
-            raise ValueError(f"Metric value cannot be negative: {self.value}")
+        """Reject a value outside the metric's range: it means the metric itself is wrong."""
+        lower, upper = METRIC_RANGES.get(self.name, (0.0, None))
+        if self.value < lower or (upper is not None and self.value > upper):
+            if self.name not in METRIC_RANGES:
+                raise ValueError(f"Metric value cannot be negative: {self.value}")
+            raise ValueError(f"Metric value {self.value} is outside the range of {self.name}")
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary format."""
@@ -83,7 +91,8 @@ class EvaluationResult:
         metrics: List of metric scores
         success: Whether evaluation succeeded
         error: Error message if evaluation failed
-        processing_time: Time taken for evaluation (seconds)
+        processing_time: Time the parser took (seconds)
+        evaluation_time: Time taken to load ground truth and compute metrics (seconds)
         timestamp: When evaluation was performed
     """
 
@@ -93,6 +102,7 @@ class EvaluationResult:
     success: bool = True
     error: str | None = None
     processing_time: float = 0.0
+    evaluation_time: float = 0.0
     timestamp: datetime = field(default_factory=datetime.now)
 
     def get_metric(self, metric_name: str) -> MetricScore | None:
@@ -132,6 +142,7 @@ class EvaluationResult:
             "success": self.success,
             "error": self.error,
             "processing_time": self.processing_time,
+            "evaluation_time": self.evaluation_time,
             "timestamp": self.timestamp.isoformat(),
         }
 
@@ -152,7 +163,7 @@ class AggregatedMetrics:
         std_metrics: Standard deviation for each metric
         min_metrics: Minimum value for each metric
         max_metrics: Maximum value for each metric
-        processing_time_total: Total processing time (seconds)
+        processing_time_total: Total parse time of the successful documents (seconds)
         timestamp: When aggregation was performed
     """
 
@@ -180,11 +191,11 @@ class AggregatedMetrics:
         return 1.0 - self.success_rate
 
     @property
-    def avg_processing_time(self) -> float:
-        """Calculate average processing time per document."""
-        if self.total_documents == 0:
-            return 0.0
-        return self.processing_time_total / self.total_documents
+    def avg_processing_time(self) -> float | None:
+        """Average parse time per successful document; None when none succeeded."""
+        if self.successful_documents == 0:
+            return None
+        return self.processing_time_total / self.successful_documents
 
     def get_mean_metric(self, metric_name: str) -> float | None:
         """Get mean value for specific metric."""

@@ -5,6 +5,10 @@ Tests section F1, reading order F1, and Kendall's tau with comprehensive
 coverage of all functions, branches, and edge cases.
 """
 
+from typing import ClassVar
+
+import pytest
+
 from data_ingestor.evaluation.metrics.structure_metrics import (
     calculate_kendall_tau,
     calculate_reading_order_f1,
@@ -161,19 +165,16 @@ class TestCalculateReadingOrderF1:
         pred = ["elem1", "elem3"]
         gt = ["elem1", "elem2", "elem3", "elem4"]
         score = calculate_reading_order_f1(pred, gt)
-        # Common: elem1, elem3
-        # Both subsequences: [elem1, elem3]
-        # Perfect match on common elements
-        assert score == 1.0
+        # LCS 2: precision 2/2, recall 2/4
+        assert score == pytest.approx(2 / 3)
 
     def test_extra_elements_correct_order(self):
         """Test when prediction has extra elements but correct order."""
         pred = ["elem0", "elem1", "elem2", "elem3", "elem5"]
         gt = ["elem1", "elem2", "elem3"]
         score = calculate_reading_order_f1(pred, gt)
-        # Common: elem1, elem2, elem3
-        # Both have same order for common elements
-        assert score == 1.0
+        # LCS 3: precision 3/5, recall 3/3
+        assert score == pytest.approx(0.75)
 
     def test_reversed_order(self):
         """Test with completely reversed order."""
@@ -285,3 +286,36 @@ class TestCalculateKendallTau:
         tau = calculate_kendall_tau(pred, gt)
         # Some pairs concordant, some discordant
         assert -1.0 < tau < 1.0
+
+
+class TestReadingOrderSequenceAlignment:
+    """F1 is LCS length over each full sequence: precision LCS/len(pred), recall LCS/len(truth)."""
+
+    ten: ClassVar = [str(i) for i in range(10)]
+
+    def test_missing_elements_cost_recall(self):
+        """One of ten found: precision 1, recall 0.1, F1 = 0.2 / 1.1 = 2/11."""
+        assert calculate_reading_order_f1(["0"], self.ten) == pytest.approx(2 / 11)
+
+    def test_one_moved_element_costs_one_element(self):
+        """First element moved to the end: LCS 9 of 10, not a collapse to 0."""
+        assert calculate_reading_order_f1([*self.ten[1:], "0"], self.ten) == pytest.approx(0.9)
+
+    def test_lines_of_one_region_are_one_step(self):
+        """Several elements mapped to one annotation, in a run, are not errors."""
+        assert calculate_reading_order_f1(["0", "0", "0", "1", "1", "2"], ["0", "1", "2"]) == 1.0
+
+    def test_returning_to_a_region_costs_precision(self):
+        """Alternating between two columns: LCS 2, precision 2/4, recall 2/2, F1 = 2/3."""
+        assert calculate_reading_order_f1(["0", "1", "0", "1"], ["0", "1"]) == pytest.approx(2 / 3)
+
+    def test_kendall_tau_ranks_a_region_where_it_first_appears(self):
+        """A later return to 'a' does not move it behind 'b'."""
+        assert calculate_kendall_tau(["a", "b", "a"], ["a", "b"]) == 1.0
+
+
+def test_section_f1_counts_each_truth_once():
+    """One heading predicted three times: precision 1/3, recall 1, F1 = 1/2 (it used to be 1.5)."""
+    heading = ("Introduction", 1)
+
+    assert calculate_section_f1([heading] * 3, [heading]) == pytest.approx(0.5)

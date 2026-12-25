@@ -10,6 +10,7 @@ from data_ingestor.evaluation.models import (
     AggregatedMetrics,
     EvaluationResult,
     MetricScore,
+    MetricType,
 )
 
 
@@ -38,6 +39,28 @@ class TestMetricScore:
         """Test that negative values raise ValueError."""
         with pytest.raises(ValueError, match="cannot be negative"):
             MetricScore(name="cer", value=-0.1)
+
+    def test_negative_kendall_tau_is_valid(self):
+        """Kendall tau runs from -1 (fully reversed) to 1, so a negative value is a real score."""
+        assert MetricScore(name=MetricType.KENDALL_TAU, value=-1.0).value == -1.0
+
+    @pytest.mark.parametrize(
+        ("metric", "value"),
+        [
+            (MetricType.KENDALL_TAU, -1.01),
+            (MetricType.KENDALL_TAU, 1.01),
+            (MetricType.READING_ORDER_F1, 1.5),
+            (MetricType.SECTION_F1, -0.1),
+        ],
+    )
+    def test_value_outside_metric_range_raises(self, metric, value):
+        """A score outside the published range means the metric is broken."""
+        with pytest.raises(ValueError, match="outside the range"):
+            MetricScore(name=metric, value=value)
+
+    def test_character_error_rate_may_exceed_one(self):
+        """CER is edits over reference length, so many insertions push it above 1."""
+        assert MetricScore(name=MetricType.CER, value=2.5).value == 2.5
 
     def test_to_dict(self):
         """Test conversion to dictionary."""
@@ -207,7 +230,7 @@ class TestAggregatedMetrics:
             successful_documents=0,
             failed_documents=0,
         )
-        assert agg.avg_processing_time == 0.0
+        assert agg.avg_processing_time is None
 
     def test_get_mean_metric(self):
         """Test getting mean metric value."""

@@ -16,6 +16,11 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
+def _format_seconds(seconds: float | None) -> str:
+    """A time for a report cell; "n/a" when nothing was timed."""
+    return "n/a" if seconds is None else f"{seconds:.2f}s"
+
+
 class BenchmarkReporter:
     """
     Generates benchmark reports in multiple formats.
@@ -177,7 +182,6 @@ class BenchmarkReporter:
             <p><strong>Run Time:</strong> {self.metadata.get('timestamp', 'N/A')}</p>
             <p><strong>Datasets:</strong> {', '.join(self.metadata.get('datasets', []))}</p>
             <p><strong>Parsers:</strong> {', '.join(self.metadata.get('parsers', []))}</p>
-            <p><strong>Workers:</strong> {self.metadata.get('workers', 'N/A')}</p>
         </div>
     </div>
 
@@ -218,7 +222,7 @@ class BenchmarkReporter:
                 <div class="stat-value">{success_rate:.1%}</div>
             </div>
             <div class="stat-card">
-                <div class="stat-label">Throughput</div>
+                <div class="stat-label">Run Throughput (parse + scoring)</div>
                 <div class="stat-value">{throughput:.1f} docs/hr</div>
             </div>
             <div class="stat-card">
@@ -263,8 +267,8 @@ class BenchmarkReporter:
                 <td class="metric-value {'success' if agg.get('success_rate', 0) > 0.95 else 'warning'}">{agg.get('success_rate', 0):.1%}</td>
             </tr>
             <tr>
-                <td>Avg Processing Time</td>
-                <td class="metric-value">{agg.get('avg_processing_time', 0):.2f}s</td>
+                <td>Avg Parse Time (successful)</td>
+                <td class="metric-value">{_format_seconds(agg.get('avg_processing_time'))}</td>
             </tr>
 """
 
@@ -305,7 +309,7 @@ class BenchmarkReporter:
                         "dataset": dataset_name,
                         "parser": parser_name,
                         "success_rate": agg.get("success_rate", 0),
-                        "avg_time": agg.get("avg_processing_time", 0),
+                        "avg_time": agg.get("avg_processing_time"),
                         "total_docs": agg.get("total_documents", 0),
                     },
                 )
@@ -322,7 +326,7 @@ class BenchmarkReporter:
                 <th>Parser</th>
                 <th>Documents</th>
                 <th>Success Rate</th>
-                <th>Avg Time (s)</th>
+                <th>Avg Parse Time</th>
             </tr>
 """
 
@@ -333,7 +337,7 @@ class BenchmarkReporter:
                 <td>{row['parser']}</td>
                 <td>{row['total_docs']}</td>
                 <td class="{'success' if row['success_rate'] > 0.95 else 'warning'}">{row['success_rate']:.1%}</td>
-                <td>{row['avg_time']:.2f}</td>
+                <td>{_format_seconds(row['avg_time'])}</td>
             </tr>
 """
 
@@ -412,8 +416,10 @@ class BenchmarkReporter:
                 rows.append(row)
 
         if rows:
+            # Parsers do not all report the same metrics, so take every column, in first-seen order.
+            fieldnames = list(dict.fromkeys(key for row in rows for key in row))
             with open(output_path, "w", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=rows[0].keys())
+                writer = csv.DictWriter(f, fieldnames=fieldnames, restval="")
                 writer.writeheader()
                 writer.writerows(rows)
 

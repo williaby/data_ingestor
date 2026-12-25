@@ -41,6 +41,13 @@ class ParserError(DataIngestorError):
         self.document_path = document_path
 
 
+class NoExtractableTextError(ParserError):
+    """Raised when a parser read the file and found no text in it: the file needs OCR.
+
+    ``parser_name`` is the parser that read it.
+    """
+
+
 class UnsupportedFormatError(DataIngestorError):
     """Exception raised when document format is not supported."""
 

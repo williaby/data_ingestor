@@ -90,7 +90,7 @@ class BaseEvaluator(ABC):
             try:
                 start_time = time.time()
                 result = self.evaluate_document(predicted, ground_truth)
-                result.processing_time = time.time() - start_time
+                result.evaluation_time = time.time() - start_time
                 results.append(result)
 
             except Exception as e:
@@ -134,23 +134,18 @@ class BaseEvaluator(ABC):
             total_documents=len(results),
             successful_documents=len(successful_results),
             failed_documents=len(results) - len(successful_results),
-            processing_time_total=sum(r.processing_time for r in results),
+            # A failed document has no parse time, and counting it as 0 s rewards failing.
+            processing_time_total=sum(r.processing_time for r in successful_results),
         )
 
-        if not successful_results:
-            return aggregated
-
-        # Collect all metric names
-        metric_names = set()
-        for result in successful_results:
-            for metric in result.metrics:
-                metric_names.add(metric.name)
+        # A failed document can carry a score: a page nothing was read from scores 0
+        metric_names = {metric.name for result in results for metric in result.metrics}
 
         # Compute statistics for each metric
         for metric_name in metric_names:
             # Collect values for this metric
             values = []
-            for result in successful_results:
+            for result in results:
                 metric = result.get_metric(metric_name)
                 if metric:
                     values.append(metric.value)

@@ -2,20 +2,22 @@
 Layout detection metrics.
 
 Implements metrics for evaluating layout detection quality:
-- mAP (mean Average Precision): Layout class detection across document
+- Layout F1: per-class F1 at one IoU threshold, averaged over classes
+
+This is not mAP. Average precision ranks predictions by confidence, and the parsers give none.
 """
 
 
-def calculate_map(
+def calculate_layout_f1(
     predicted_boxes: list[dict],
     ground_truth_boxes: list[dict],
     iou_threshold: float = 0.5,
 ) -> float:
     """
-    Calculate mAP (mean Average Precision) for layout detection.
+    Calculate layout detection F1.
 
-    mAP measures how well layout elements are detected across multiple classes.
-    Uses IoU (Intersection over Union) for bounding box matching.
+    Predictions are matched one-to-one to ground truth boxes of the same class with
+    IoU (Intersection over Union) at or above the threshold.
 
     Args:
         predicted_boxes: List of predicted boxes with class, bbox coordinates
@@ -23,11 +25,7 @@ def calculate_map(
         iou_threshold: IoU threshold for considering a match (default: 0.5)
 
     Returns:
-        mAP score (0.0-1.0, higher = better)
-
-    # TODO(Phase 1.5): Implement proper mAP calculation with per-class AP
-    # TODO(Phase 1.5): Use COCO-style mAP with multiple IoU thresholds
-    # TODO(Phase 1.5): Handle confidence scores for ranking predictions
+        Mean per-class F1 over every class predicted or annotated (0.0-1.0, higher = better)
     """
     if not ground_truth_boxes:
         return 1.0 if not predicted_boxes else 0.0
@@ -35,45 +33,27 @@ def calculate_map(
     if not predicted_boxes:
         return 0.0
 
-    # Get unique classes
-    classes = {box.get("class") for box in ground_truth_boxes}
+    # A class only the parser saw is all false positives, so it must be counted too.
+    classes = {box.get("class") for box in [*ground_truth_boxes, *predicted_boxes]}
 
-    # Calculate AP for each class
-    aps = []
-    for cls in classes:
-        ap = _calculate_class_ap(
-            predicted_boxes,
-            ground_truth_boxes,
-            cls,
-            iou_threshold,
-        )
-        aps.append(ap)
+    scores = [_calculate_class_f1(predicted_boxes, ground_truth_boxes, cls, iou_threshold) for cls in classes]
 
-    # Mean AP across all classes
-    return sum(aps) / len(aps) if aps else 0.0
+    return sum(scores) / len(scores)
 
 
-def _calculate_class_ap(
+def _calculate_class_f1(
     predicted: list[dict],
     ground_truth: list[dict],
     target_class: str,
     iou_threshold: float,
 ) -> float:
-    """Calculate Average Precision for a single class."""
+    """Calculate F1 for a single class."""
     # Filter by class
     pred_cls = [p for p in predicted if p.get("class") == target_class]
     gt_cls = [g for g in ground_truth if g.get("class") == target_class]
 
-    if not gt_cls:
-        return 1.0 if not pred_cls else 0.0
-
-    if not pred_cls:
-        return 0.0
-
     # Match predictions to ground truth
-    matched_gt = set()
-    tp = 0
-    fp = 0
+    matched_gt: set[int] = set()
 
     for pred in pred_cls:
         best_iou = 0.0
@@ -89,23 +69,16 @@ def _calculate_class_ap(
                 best_gt_idx = i
 
         if best_iou >= iou_threshold and best_gt_idx is not None:
-            tp += 1
             matched_gt.add(best_gt_idx)
-        else:
-            fp += 1
 
-    fn = len(gt_cls) - tp
-
-    # Calculate precision and recall
-    precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
-    recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
-
-    # Simplified AP (not interpolated)
-    # Phase 1.5 will use proper interpolated precision-recall curve
-    if precision + recall == 0:
+    true_positives = len(matched_gt)
+    if not true_positives:
         return 0.0
 
-    return 2 * precision * recall / (precision + recall)  # F1 as simplified AP
+    precision = true_positives / len(pred_cls)
+    recall = true_positives / len(gt_cls)
+
+    return 2 * precision * recall / (precision + recall)
 
 
 def _calculate_iou(bbox1: list[float], bbox2: list[float]) -> float:

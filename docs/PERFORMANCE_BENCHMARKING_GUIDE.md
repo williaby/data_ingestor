@@ -22,6 +22,41 @@
 
 ---
 
+## What runs today
+
+Only the DocLayNet benchmark exists. ReadOC, PubTables, parallel workers, per-document timeouts and the
+metrics not listed here are the original plan, described further down.
+
+1. Unpack `DocLayNet_core.zip` (`COCO/`, `PNG/`) and `DocLayNet_extra.zip` (`PDF/`, `JSON/`) into one folder.
+2. Copy `data/benchmarks/config.example.yaml` to `data/benchmarks/config.yaml` and set `path` to that folder.
+3. Run it (`--config` selects another config file):
+
+```bash
+uv run data-ingestor benchmark -p pymupdf -p pymupdf4llm -o baseline.json
+uv run data-ingestor benchmark-report results/baseline.json --format all
+```
+
+Documents are parsed one at a time. The command exits 1 if the annotations or documents are missing, or if
+no document succeeded. A value of `-o` with a folder in it is a path; a bare name is saved in `--output-dir`.
+
+| Metric | Reported when | Meaning |
+|---|---|---|
+| `layout_f1` | The parser gives boxes (PyMuPDF) | Per-class F1 at IoU 0.5 in image pixels, averaged over classes |
+| `reading_order_f1` | Every annotation has a `reading_order` | Longest-common-subsequence F1 of the region order |
+| `kendall_tau` | As above, with two or more regions matched | Rank correlation, -1 to 1 |
+
+DocLayNet itself has no reading order, so its runs report `layout_f1` only. It is not mAP: the parsers give no
+confidence scores to rank by. PyMuPDF4LLM gives no boxes, so only its parse time and success rate are recorded.
+A page nothing is read from, such as a picture with no text layer, is a failed document that scores 0 in
+`layout_f1` for a parser with boxes.
+Parse time covers the parser alone and is averaged over successful documents.
+
+No benchmark scores text yet; `calculate_cer` is available for that. BLEU, chrF, TEDS, cell match and header
+F1 appear below as plans: their code was removed because nothing called it, and the TEDS stand-in computed no
+tree edit distance.
+
+---
+
 ## Overview
 
 This guide provides a comprehensive framework for evaluating and benchmarking the Data Ingestor pipeline
@@ -177,19 +212,9 @@ unzip DocLayNet_core.zip -d data/cache/doclaynet
 **Ground Truth Format**:
 - COCO/JSON format annotations
 - 11 layout classes: text, title, list, table, figure, caption, footnote, formula, section-header, page-header, page-footer
-- Bounding boxes with class labels
-- Reading order sequences
+- Bounding boxes with class labels, in the pixels of 1025 x 1025 page images
 
-**Key Metrics**:
-- mAP (mean average precision) for layout classes
-- Reading-order sequence F1
-- Kendall tau (reading order correlation)
-- Per-class precision/recall
-
-**Acceptance Criteria**:
-- mAP > 0.80
-- Reading order accuracy > 0.90
-- Per-class precision > 0.75
+**Key Metrics**: see [What runs today](#what-runs-today). The annotations carry no reading order.
 
 ---
 
@@ -231,67 +256,9 @@ wget https://github.com/microsoft/table-transformer/releases/download/v1.0/PubTa
 
 ### Dataset Configuration File
 
-Create `data/benchmarks/config.yaml`:
-
-```yaml
-version: "1.0"
-datasets:
-  readoc:
-    enabled: true
-    sample_size: 500
-    path: "data/benchmarks/readoc"
-    metrics:
-      - section_f1
-      - list_f1
-      - table_f1
-      - text_cer
-      - bleu
-      - chrf
-    weight: 0.4  # 40% of overall score
-
-  doclaynet:
-    enabled: true
-    sample_size: 1000
-    path: "data/benchmarks/doclaynet"
-    metrics:
-      - map_layout
-      - reading_order_f1
-      - kendall_tau
-    weight: 0.3  # 30% of overall score
-
-  pubtables:
-    enabled: true
-    sample_size: 500
-    path: "data/benchmarks/pubtables-1m"
-    metrics:
-      - teds
-      - cell_exact_match
-      - header_f1
-    weight: 0.3  # 30% of overall score
-
-parsers:
-  baseline:
-    - pymupdf
-    - pymupdf4llm
-  phase2:
-    - marker  # With intelligent OCR
-    - docling  # For complex tables
-    - pymupdf4llm
-    - pymupdf
-
-execution:
-  parallel_workers: 4
-  timeout_per_doc: 120  # seconds
-  retry_on_failure: true
-  max_retries: 2
-  save_outputs: true
-
-reporting:
-  format: [html, json, csv]
-  include_visualizations: true
-  compare_to_baseline: true
-  generate_diff_report: true
-```
+See [`data/benchmarks/config.example.yaml`](../data/benchmarks/config.example.yaml). For each dataset it gives
+`path`, `annotations` (default `COCO`), `documents` (default `PDF`), and optionally `sample_size`,
+`sample_strategy` and `sample_seed`. Nothing else is read.
 
 ---
 
@@ -508,23 +475,14 @@ def benchmark_report(
 **Usage Examples**:
 
 ```bash
-# Run full benchmark suite
-uv run data-ingestor benchmark --dataset all
+# Run the DocLayNet benchmark with both default parsers
+uv run data-ingestor benchmark
 
-# Benchmark specific dataset with specific parsers
-uv run data-ingestor benchmark \
-    --dataset readoc \
-    --parsers "marker,docling,pymupdf4llm" \
-    --output-dir data/results/marker_evaluation
+# One parser, another config file, another output directory
+uv run data-ingestor benchmark -d doclaynet -p pymupdf --config my-config.yaml --output-dir data/results
 
-# Generate comparison report
-uv run data-ingestor benchmark-report run_20251103_143022 --format html
-
-# Quick validation run (subset)
-uv run data-ingestor benchmark \
-    --dataset readoc \
-    --sample-size 50 \
-    --quick-mode
+# Generate a report from a results file
+uv run data-ingestor benchmark-report results/benchmark_20251103_143022.json --format html
 ```
 
 ---
@@ -1077,16 +1035,7 @@ python scripts/benchmarks/download_datasets.py --dataset readoc --force
 **Symptom**: `MemoryError`, OOM kills during benchmark
 
 **Solutions**:
-```bash
-# Reduce batch size
-uv run data-ingestor benchmark --batch-size 10
-
-# Process sequentially (no parallelism)
-uv run data-ingestor benchmark --workers 1
-
-# Process subset
-uv run data-ingestor benchmark --sample-size 100
-```
+Documents are already processed one at a time. To run a subset, set `sample_size` in the config file.
 
 #### 4. Metric Calculation Failures
 
@@ -1095,10 +1044,7 @@ uv run data-ingestor benchmark --sample-size 100
 **Debugging**:
 ```python
 # Enable debug logging
-uv run data-ingestor benchmark --log-level DEBUG
-
-# Save intermediate outputs
-uv run data-ingestor benchmark --save-outputs --debug-mode
+uv run data-ingestor --debug benchmark
 
 # Validate specific document
 python scripts/benchmarks/debug_single_doc.py \
@@ -1112,12 +1058,6 @@ python scripts/benchmarks/debug_single_doc.py \
 
 **Optimizations**:
 ```bash
-# Increase parallelism
-uv run data-ingestor benchmark --workers 8
-
-# Skip output saving
-uv run data-ingestor benchmark --no-save-outputs
-
 # Profile execution
 uv run python -m cProfile -o benchmark.prof \
     -m data_ingestor.cli.main benchmark --dataset readoc

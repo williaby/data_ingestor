@@ -14,9 +14,8 @@
 # only. The image holds no secrets: every setting is read from
 # DATA_INGESTOR_* environment variables at start.
 #
-# #CRITICAL: the build needs tiktoken, numpy, scipy and psutil in the runtime
-# dependency list, which williaby/data_ingestor PR #76 declares. Without it
-# the CLI fails at import. #VERIFY: `data-ingestor chunk --help` runs in the
+# #CRITICAL: every package the CLI imports must be in the runtime dependency
+# list, or it fails at import. #VERIFY: `data-ingestor chunk --help` runs in the
 # smoke test of .github/workflows/build-chunk-image.yml.
 
 # =============================================================================

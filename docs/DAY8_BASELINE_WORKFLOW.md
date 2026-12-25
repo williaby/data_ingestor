@@ -115,8 +115,7 @@ python scripts/run_baseline.py --full
 # Custom configuration
 python scripts/run_baseline.py --full \
   --datasets readoc doclaynet pubtables \
-  --parsers pymupdf pymupdf4llm \
-  --workers 4
+  --parsers pymupdf pymupdf4llm
 ```
 
 **This will execute**:
@@ -133,19 +132,16 @@ python scripts/run_baseline.py --full \
 # 1. PyMuPDF baseline
 data-ingestor benchmark \
   --parsers pymupdf \
-  --workers 4 \
   --output results/phase1_baseline_pymupdf.json
 
 # 2. PyMuPDF4LLM baseline
 data-ingestor benchmark \
   --parsers pymupdf4llm \
-  --workers 4 \
   --output results/phase1_baseline_pymupdf4llm.json
 
 # 3. Combined baseline (both parsers)
 data-ingestor benchmark \
-  --parsers pymupdf pymupdf4llm \
-  --workers 4 \
+  --parsers pymupdf --parsers pymupdf4llm \
   --output results/phase1_baseline_combined.json
 ```
 
@@ -263,7 +259,7 @@ Create comprehensive summary document: `docs/PHASE1_BASELINE_RESULTS.md`
 
 3. **Quality Metrics**
    - READoc: Section F1, List F1, Table F1, CER
-   - DocLayNet: mAP, Reading Order F1, Kendall tau
+   - DocLayNet: Layout F1
    - PubTables: TEDS, Cell Match, Header F1
 
 4. **Parser Comparison**
@@ -307,11 +303,10 @@ Create comprehensive summary document: `docs/PHASE1_BASELINE_RESULTS.md`
 
 #### DocLayNet (Layout Detection)
 
-| Metric | Phase 1 Target | Phase 2 Target |
-|--------|----------------|----------------|
-| mAP | 0.70-0.75 | > 0.80 |
-| Reading Order F1 | 0.80-0.85 | > 0.90 |
-| Kendall tau | 0.75-0.85 | > 0.85 |
+A run reports `layout_f1` only, and no target is set for it. The earlier mAP target does not apply: layout F1
+is not mAP, because the parsers give no confidence scores. DocLayNet annotates no reading order, so reading
+order F1 and Kendall tau are not reported. See "What runs today" in
+[PERFORMANCE_BENCHMARKING_GUIDE.md](PERFORMANCE_BENCHMARKING_GUIDE.md).
 
 #### PubTables (Table Structure)
 
@@ -345,9 +340,8 @@ Create comprehensive summary document: `docs/PHASE1_BASELINE_RESULTS.md`
 
 **Solutions**:
 1. Check for problematic documents (large PDFs, complex tables)
-2. Increase timeout: modify `timeout_per_doc` in config
-3. Reduce workers: `--workers 2`
-4. Monitor system resources: `htop` or `top`
+2. There is no per-document timeout: interrupt the run and leave the document out
+3. Monitor system resources: `htop` or `top`
 
 ### Issue: High Failure Rate (> 10%)
 
@@ -364,7 +358,7 @@ Create comprehensive summary document: `docs/PHASE1_BASELINE_RESULTS.md`
 **Symptoms**: Process killed, memory errors
 
 **Solutions**:
-1. Reduce workers: `--workers 2`
+1. Lower `sample_size` in the config
 2. Process datasets separately
 3. Close other applications
 4. Upgrade system memory if possible
