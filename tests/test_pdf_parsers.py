@@ -1,6 +1,7 @@
 """Comprehensive tests for PDF parser implementations."""
 
 import importlib.util
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -16,6 +17,12 @@ requires_marker = pytest.mark.skipif(
     importlib.util.find_spec("marker") is None,
     reason="marker-pdf not installed (optional advanced-pdf extra)",
 )
+
+
+def _fake_marker_modules() -> dict[str, MagicMock]:
+    """Stand-ins for the marker modules MarkerParser imports, for environments without the extra."""
+    names = ("marker", "marker.config", "marker.config.parser", "marker.converters", "marker.converters.pdf")
+    return {name: MagicMock() for name in (*names, "marker.models")}
 
 
 class TestPyMuPDFParser:
@@ -540,23 +547,36 @@ class TestMarkerParserExtended:
 
         assert languages == []
 
-    @patch("data_ingestor.parsers.pdf_parser.marker", create=True)
-    def test_health_check_with_marker(self, mock_marker) -> None:
-        """Test health check when marker modules are available."""
-        # Mock the marker submodules
-        mock_convert = MagicMock()
-        mock_models = MagicMock()
-        mock_marker.convert.convert_single_pdf = mock_convert
-        mock_marker.models.load_all_models = mock_models
-
+    def test_health_check_passes_when_the_modules_parse_uses_are_importable(self) -> None:
+        """The check must import what parse() imports, not modules that Marker removed."""
         parser = MarkerParser()
         parser._marker_available = True
 
-        result = parser.health_check()
+        with patch.dict(sys.modules, _fake_marker_modules()):
+            assert parser.health_check() is True
 
-        # Should return False because the import will still fail in the actual code
-        # but the test verifies the code path
-        assert isinstance(result, bool)
+    @pytest.mark.parametrize("missing", ["marker.config.parser", "marker.converters.pdf", "marker.models"])
+    def test_health_check_fails_when_a_needed_module_is_missing(self, missing: str) -> None:
+        parser = MarkerParser()
+        parser._marker_available = True
+
+        with patch.dict(sys.modules, {**_fake_marker_modules(), missing: None}):
+            assert parser.health_check() is False
+
+    def test_debug_dumps_stay_off(self, tmp_path: Path) -> None:
+        """Marker's debug option writes page images and text to disk, so it must never be passed."""
+        pdf = tmp_path / "doc.pdf"
+        pdf.write_bytes(b"%PDF-1.4")
+        modules = _fake_marker_modules()
+        parser = MarkerParser()
+        parser._marker_available = True
+
+        with patch.dict(sys.modules, modules):
+            parser.parse(Document(source_path=str(pdf), format=DocumentFormat.PDF))
+
+        (config,) = modules["marker.config.parser"].ConfigParser.call_args.args
+        assert config["paginate_output"] is True  # the config really is the one parse() built
+        assert not [key for key in config if "debug" in key]
 
     def test_estimate_confidence_table(self) -> None:
         """Test confidence for table elements."""

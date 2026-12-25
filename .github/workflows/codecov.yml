@@ -19,6 +19,9 @@ jobs:
     name: Upload Coverage to Codecov
     runs-on: ubuntu-latest
     if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    env:
+      # The secrets context is not available in a step's "if", so the token is read from env there
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
     steps:
       - name: Harden the runner (Audit outbound calls)
@@ -39,17 +42,15 @@ jobs:
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5.5.5
-        if: ${{ secrets.CODECOV_TOKEN != '' }}
+        if: ${{ env.CODECOV_TOKEN != '' }}
         with:
           file: ./coverage.xml
           fail_ci_if_error: false
-          token: ${{ secrets.CODECOV_TOKEN }}
+          token: ${{ env.CODECOV_TOKEN }}
           flags: python-3.11
           name: Data Ingestor Coverage (Python 3.11)
           verbose: true
           commit_parent: ${{ github.event.workflow_run.head_sha }}
-        env:
-          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
       - name: Coverage upload status
         if: always()

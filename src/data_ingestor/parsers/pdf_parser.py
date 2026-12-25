@@ -518,7 +518,7 @@ class MarkerParser(BaseParser):
         start_time = time.time()
 
         try:
-            # Marker 1.10.x API - completely different from 0.2.x
+            # Marker 2.x API (the converter interface has been stable since 1.x)
             from marker.config.parser import ConfigParser
             from marker.converters.pdf import PdfConverter
             from marker.models import create_model_dict
@@ -548,7 +548,9 @@ class MarkerParser(BaseParser):
             # #VERIFY: Monitor processing time and quality improvements
             config["paginate_output"] = True  # Add page separators for page tracking
             config["force_ocr"] = False  # Disabled: Too slow for real-world PDFs (was causing 20+ min hangs)
-            config["debug"] = True  # Enable debug logging for diagnostics
+            # #CRITICAL: Confidentiality: Marker's "debug" option is not a log level. It writes every page
+            # as an image, plus the extracted text, next to the installed package, so it must stay off.
+            # #VERIFY: tests/test_pdf_parsers.py::TestMarkerParser::test_debug_dumps_stay_off
 
             # Configure LLM enhancement with fallback support
             # #CRITICAL: LLM API Configuration: API key must be valid
@@ -884,7 +886,7 @@ class MarkerParser(BaseParser):
 
             # Detect page markers (format: "{N}" where N is 0-indexed page number)
             # #ASSUME: Page Markers: paginate_output uses {N} format (0-indexed)
-            # #VERIFY: Format confirmed from Marker 1.10.x output
+            # #VERIFY: Format confirmed from Marker 2.2.1 output
             page_match = re.match(r"^\{(\d+)\}", line_stripped)
             if page_match:
                 # Convert from 0-indexed to 1-indexed
@@ -968,9 +970,10 @@ class MarkerParser(BaseParser):
             return False
 
         try:
-            # Try to import core marker modules
-            from marker.convert import convert_single_pdf
-            from marker.models import load_all_models
+            # The modules parse() uses; importing them does not download models
+            from marker.config.parser import ConfigParser
+            from marker.converters.pdf import PdfConverter
+            from marker.models import create_model_dict
 
             return True
         except ImportError as e:

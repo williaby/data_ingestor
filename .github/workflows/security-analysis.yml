@@ -84,7 +84,7 @@ jobs:
           # Verify critical security-sensitive packages
           uv run --frozen python -c "
           import sys
-          critical_deps = ['pdfplumber', 'pypdf', 'pydantic', 'tiktoken']
+          critical_deps = ['fitz', 'docling_core', 'pydantic', 'tiktoken']
           for dep in critical_deps:
               try:
                   __import__(dep.replace('-', '_'))

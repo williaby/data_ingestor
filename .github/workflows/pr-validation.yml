@@ -64,19 +64,18 @@ jobs:
 
           # Critical dependencies for document processing (import names)
           critical_deps = {
-              'pdfplumber': 'PDF text extraction',
               'fitz': 'PyMuPDF PDF parsing',
               'pymupdf4llm': 'LLM-optimized PDF extraction',
-              'docx': 'Word document processing',
+              'docling_core': 'Document model and structure-aware chunking',
+              'transformers': 'Tokenizer that sizes chunks',
               'tiktoken': 'Token counting',
               'pydantic': 'Data validation'
           }
 
           # Optional but important dependencies
           optional_deps = {
-              'docling': 'Advanced PDF parsing',
-              'transformers': 'Vision models for OCR',
-              'torch': 'Deep learning backend'
+              'marker': 'Advanced PDF parsing (advanced-pdf extra)',
+              'torch': 'GPU detection for Marker'
           }
 
           print('📄 Document Processing Dependency Validation:')

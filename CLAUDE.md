@@ -67,7 +67,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **Key Differentiators**:
 - Intelligent OCR routing (~5x average speedup vs blanket OCR - Phase 2)
-- Hybrid parser architecture (Marker GPL-3.0 + Docling MIT)
+- Hybrid parser architecture (Marker Apache-2.0 + Docling MIT)
 - 97.9% table accuracy with Docling TableFormer (Phase 2)
 - Comprehensive evaluation framework with DocLayNet (81,471 documents)
 
@@ -89,7 +89,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 **Before Commit:**
 1. `make test-pre-commit` (< 2 min validation)
 2. `make lint` (Black, Ruff, MyPy, markdownlint, yamllint)
-3. `make security` (Bandit, Safety dependency scan)
+3. `make security` (Bandit, pip-audit dependency scan)
 4. Pre-commit hooks execute automatically
 
 **Before PR:**
@@ -216,7 +216,7 @@ yamllint .
 make security
 
 # Individual security tools
-uv run safety check
+uv run pip-audit --skip-editable
 uv run bandit -r src
 ```
 
@@ -476,11 +476,10 @@ uv run pytest tests/unit/ -n auto -v
 ## Security Considerations
 
 ### Dependency Security
-- Marker parser uses GPL-3.0 license (acceptable for this use case)
-- **Known Vulnerability**: marker-pdf constrains regex to <2025.0.0 (CVE-2025-78558 ReDoS)
-  - Mitigation: Input validation on regex patterns
-  - Trade-off: Advanced PDF features vs vulnerability
-  - For production: Consider skipping `--with advanced-pdf` group
+- Marker 2.x code is Apache-2.0. Its model weights use a modified OpenRAIL-M license (free for research,
+  personal use, and companies under $5M in funding or revenue)
+- `[tool.uv] override-dependencies` lifts the `huggingface-hub` cap that surya-ocr (Marker) sets, so that
+  `transformers` can take security fixes. Remove the override once surya-ocr raises its cap.
 
 ### Input Validation
 - All user inputs validated via Pydantic models
@@ -505,7 +504,7 @@ Before committing ANY changes, ensure:
 - [ ] **Agent Validation**: Was all agent work reviewed and validated?
 - [ ] **Security Keys**: GPG and SSH keys present and validated
 - [ ] **Code Quality**: Black formatting, Ruff linting, MyPy type checking passed
-- [ ] **Security Scans**: Bandit and Safety checks completed successfully
+- [ ] **Security Scans**: Bandit and pip-audit checks completed successfully
 - [ ] **Test Coverage**: All tests pass with minimum 80% coverage
 - [ ] **File-Specific Linters**: Markdown (120 chars), YAML (120 chars) passed
 - [ ] **Git Signing**: Commits are signed (Git signing key configured)

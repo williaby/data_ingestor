@@ -96,12 +96,7 @@ jobs:
 
       - name: Install dependencies with document processing libraries
         run: |
-          # Install main dependencies including docling, marker, transformers
           uv sync --frozen
-
-          # Verify document processing dependencies
-          uv run --frozen python -c "import docling; print(f'Docling version: {docling.__version__}')" || echo "Docling not available"
-          uv run --frozen python -c "import pdfplumber; print('pdfplumber installed successfully')"
 
       - name: Document processing dependency validation
         run: |
@@ -109,8 +104,8 @@ jobs:
           uv run --frozen python -c "
           import sys
           # Import names (not package names) for the project's core document deps
-          required_deps = ['pdfplumber', 'fitz', 'pymupdf4llm', 'docx', 'tiktoken']
-          optional_deps = ['docling', 'transformers', 'torch']
+          required_deps = ['fitz', 'pymupdf4llm', 'docling_core', 'transformers', 'tiktoken']
+          optional_deps = ['marker', 'torch']
 
           print('🔍 Core Dependencies:')
           for dep in required_deps:

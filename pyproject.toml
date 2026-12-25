@@ -23,89 +23,41 @@ classifiers = [
 ]
 requires-python = ">=3.11,<3.13"
 dependencies = [
-    "gradio>=6.16.0,<7.0.0",
-    "fastapi>=0.116.0,<1.0.0",
-    "uvicorn[standard]>=0.35.0,<0.36.0",
-    "httpx>=0.27.0,<0.28.0",
+    # Only what src/ imports is declared here. Add a dependency together with the code that uses it.
+    # CLI and configuration
+    "click>=8.2.0,<9.0.0",
+    "rich>=14.0.0,<15.0.0",
     "pydantic>=2.11.0,<3.0.0",
     "pydantic-settings>=2.2.1,<3.0.0",
-    # Temporarily relaxed to allow marker-pdf compatibility (requires anthropic <0.47.0)
-    # Tighten back to >=0.57.0,<0.58.0 when implementing LLM features
-    "anthropic>=0.46.0,<1.0.0",
-    "openai>=1.12.0,<2.0.0",
-    "cryptography>=50.0.0,<51.0.0",
-    "pyjwt[crypto]>=2.10.1,<3.0.0",
-    "python-gnupg>=0.5.7,<0.6.0",
     "pyyaml>=6.0.2,<7.0.0",
-    "toml>=0.10.2,<0.11.0",
-    "python-multipart>=0.0.31,<0.1.0",
-    "redis[hiredis]>=6.0.0,<7.0.0",
-    "prometheus-client>=0.20.0,<0.21.0",
-    "python-dotenv>=1.0.1,<2.0.0",
+    # HTTP clients (docling-serve, document store)
+    "httpx>=0.28.1,<0.29.0",
+    # Format detection
     "python-magic>=0.4.27,<0.5.0",
-    "structlog>=24.0.0,<26.0.0",
-    "rich>=14.0.0,<15.0.0",
-    "tenacity>=9.0.0,<10.0.0",
-    "python-dateutil>=2.9.0,<3.0.0",
-    "aiofiles>=24.1.0,<25.0.0",
-    "asyncer>=0.0.5,<1.0.0",
-    "mcp>=1.10.1,<2.0.0",
-    "sentry-sdk>=2.0.0,<3.0.0",
-    "opentelemetry-api>=1.25.0,<2.0.0",
-    "typing-extensions>=4.10.0,<5.0.0",
-    "slowapi>=0.1.9,<0.2.0",
-    "cachetools>=6.1.0,<7.0.0",
-    "defusedxml>=0.7.1,<0.8.0",
-    "starlette>=1.3.1",
-    "aiohttp>=3.12.15,<4.0.0",
-    # Imported by chunking, evaluation and benchmarking code, so they are runtime dependencies
+    # PDF processing
+    "pymupdf>=1.24.0,<2.0.0",
+    "pymupdf4llm>=0.0.25,<0.0.26",
+    # Note: Advanced PDF processing with marker-pdf available via optional extra
+    # Install with: uv sync --extra advanced-pdf
+    # Image processing for PDF resolution enhancement
+    "opencv-python-headless>=4.10.0,<5.0.0",
+    "pillow>=13.0.0,<14.0.0",
+    # Language detection
+    # Pinned below 2.2: 2.2.0 dropped Python 3.11 support
+    "lingua-language-detector>=2.1.1,<2.2.0",
+    # Chunking, evaluation and benchmarking
     "tiktoken>=0.8.0,<1.0.0",
     "numpy>=1.26.1,<2.0.0",
     "scipy>=1.11.0,<2.0.0",
     "psutil>=5.9.0,<8.0.0",
-    "plotly>=6.3.0,<7.0.0",
-    "pandas>=2.3.1,<3.0.0",
-    "jinja2>=3.1.6,<4.0.0",
-    # Document processing dependencies for RAG ingestion pipeline
-    # PDF processing
-    "pymupdf>=1.24.0,<2.0.0",
-    "pymupdf4llm>=0.0.25,<0.0.26",
-    # Image processing for PDF resolution enhancement
-    "opencv-python-headless>=4.10.0,<5.0.0",
-    "pillow>=10.1.0,<11.0.0",  # Compatible with marker-pdf
-    # Note: Advanced PDF processing with marker-pdf available via optional extra
-    # Install with: uv sync --extra advanced-pdf
+    "tqdm>=4.66.1,<5.0.0",
     # Note: the full docling package is not a dependency. Conversion goes through a docling-serve
     # service (see conversion/); docling-core below supplies the document model and chunker.
-    # DOCX processing
-    "python-docx>=1.1.0,<2.0.0",
-    "docx2python>=3.1.2,<4.0.0",
-    # Web scraping
-    "beautifulsoup4>=4.12.0,<5.0.0",
-    "lxml>=6.0.0,<7.0.0",
-    "playwright>=1.48.0,<2.0.0",
-    # Video/Audio transcription
-    "faster-whisper>=1.0.0,<2.0.0",
-    "ffmpeg-python>=0.2.0,<0.3.0",
-    # Task queue
-    "celery[redis]>=5.4.0,<6.0.0",
-    "kombu>=5.4.0,<6.0.0",
-    # CLI
-    "click>=8.1.7,<9.0.0",
-    # Chunking and text processing
-    "langchain-text-splitters>=1.0.0,<2.0.0",
-    # Language detection
-    # Pinned below 2.2: 2.2.0 dropped Python 3.11 support
-    "lingua-language-detector>=2.1.1,<2.2.0",
-    # PDF table extraction
-    "pdfplumber>=0.11.0,<0.12.0",
-    # Structure-aware chunking (HybridChunker). 2.99.0 is the version the tests ran against; it
-    # handles headings longer than the token budget, which earlier releases do not.
+    # Structure-aware chunking (HybridChunker). Releases before 2.99.0 mishandle headings longer than
+    # the token budget; 2.104.0 is the first that accepts the patched pillow 13.
     # Its [chunking] extra supplies transformers (AutoTokenizer in chunking/hybrid_chunker.py).
-    # transformers is deliberately not declared here: every release below 5 carries open HIGH
-    # advisories with no patched 4.x release, and 5.x conflicts with the marker-pdf cap
-    # (transformers<5). The resolved version is set by uv.lock, not by a range declared here.
-    "docling-core[chunking]>=2.99.0,<3",
+    # transformers is deliberately not declared here; uv.lock sets the resolved version.
+    "docling-core[chunking]>=2.104.0,<3",
 ]
 
 [project.urls]
@@ -125,7 +77,7 @@ data-ingestor = "data_ingestor.cli.main:cli"
 # - For production: Skip this extra and upgrade regex to >=2025.2.10
 # - For advanced PDF: Install this extra, accept vulnerability, use input validation
 advanced-pdf = [
-    "marker-pdf>=1.9.3,<2.0.0",
+    "marker-pdf>=2.2.1,<3.0.0",
 ]
 
 # Development dependency groups (PEP 735)
@@ -148,7 +100,6 @@ dev = [
     "types-python-dateutil>=2.8.19.20240106",
     "types-aiofiles>=24.0.0",
     "bandit[toml]==1.7.7",
-    "safety>=3.0.1",
     "detect-secrets>=1.5.0",
     "pre-commit>=4.0.0",
     "nox>=2025.1.0",
@@ -189,6 +140,10 @@ test = [
 # All non-optional dependency groups are installed by default via uv sync.
 # advanced-pdf remains opt-in via the optional extra (uv sync --extra advanced-pdf).
 default-groups = ["dev", "test", "azure", "ml", "docs"]
+# surya-ocr (from the advanced-pdf extra) still caps huggingface-hub below 2, which holds transformers
+# at a release with a high-severity advisory (CVE-2026-145808) for every install, extra or not.
+# Marker 2.2.1 was run on a real PDF with this override. Remove it once surya-ocr lifts its cap.
+override-dependencies = ["huggingface-hub>=2.4.0,<3"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/data_ingestor"]
