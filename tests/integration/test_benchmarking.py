@@ -308,6 +308,8 @@ class TestBenchmarkCommandEndToEnd:
         assert parsers["pymupdf"]["aggregated"]["successful_documents"] == 3
         assert parsers["pymupdf"]["aggregated"]["mean_metrics"] == {"layout_f1": 1.0}
         assert parsers["pymupdf4llm"]["aggregated"]["mean_metrics"] == {}
+        assert "No accuracy metric for pymupdf4llm" in result.output.replace("\n", "")
+        assert "No accuracy metric for pymupdf " not in result.output.replace("\n", "")
 
         report = tmp_path / "metrics.csv"
         result = CliRunner().invoke(
@@ -342,6 +344,48 @@ class TestBenchmarkCommandEndToEnd:
         assert "Ground truth not found for other-page0" in output
         # The per-document errors are kept for inspection.
         assert (tmp_path / "out" / "r.json").exists()
+
+    def test_one_parser_succeeding_does_not_hide_another_that_never_did(self, tmp_path: Path) -> None:
+        """Two-page PDFs can be parsed but not scored against one-page annotations."""
+        _write_doclaynet(tmp_path / "DocLayNet")
+        for path in (tmp_path / "DocLayNet" / "PDF").iterdir():
+            with pymupdf.open(path) as pdf:
+                pdf.new_page()
+                pdf.saveIncr()
+
+        result, output = self._run(tmp_path, "-p", "pymupdf4llm", "-p", "pymupdf")
+
+        assert result.exit_code == 1, result.output
+        assert "No document succeeded for pymupdf on doclaynet" in output
+        assert "annotates single pages" in output
+        assert "Benchmark Complete" not in output
+        assert (tmp_path / "out" / "r.json").exists()
+
+    @pytest.mark.parametrize(
+        ("extra", "message"),
+        [
+            (["-p", "pymupdf", "-p", "pymupdf4llmm"], "Unknown parser: pymupdf4llmm"),
+            (["-d", "doclaynet", "-d", "pubtables"], "Cannot benchmark pubtables"),
+            (["-o", "."], "names a directory"),
+        ],
+    )
+    def test_a_run_that_cannot_finish_as_asked_never_starts(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        extra: list[str],
+        message: str,
+    ) -> None:
+        _write_doclaynet(tmp_path / "DocLayNet")
+        parsed = []
+        monkeypatch.setattr(BenchmarkRunner, "run_batch", lambda *args, **kwargs: parsed.append(args))
+        monkeypatch.chdir(tmp_path)
+
+        result, output = self._run(tmp_path, *extra)
+
+        assert result.exit_code == 1, result.output
+        assert message in output
+        assert parsed == []
 
     def test_missing_config_file_is_named(self, tmp_path: Path) -> None:
         """--config pointing nowhere fails on that path."""

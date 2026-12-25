@@ -869,6 +869,18 @@ class TestBenchmarkPagesWithNothingExtracted:
         assert aggregated.successful_documents == 1
         assert aggregated.mean_metrics["layout_f1"] == 0.5
 
+    def test_a_file_the_parser_fails_on_scores_zero_too(self, tmp_path: Path) -> None:
+        """Or a parser that crashes would score better than one that reads nothing."""
+        documents, coco = self._dataset(tmp_path)
+        documents[1].write_bytes(b"%PDF-1.7\nmade-up damage")
+        evaluator = DocLayNetEvaluator(coco, coco_dir=coco)
+
+        results = BenchmarkRunner().run_batch(documents, "pymupdf", evaluator)
+
+        assert [r.success for r in results] == [True, False]
+        assert results[1].get_metric("layout_f1").value == 0.0
+        assert evaluator.aggregate_results(results).mean_metrics["layout_f1"] == 0.5
+
     def test_a_parser_without_boxes_is_given_no_layout_score_for_it(self, tmp_path: Path) -> None:
         documents, coco = self._dataset(tmp_path)
 
@@ -879,7 +891,7 @@ class TestBenchmarkPagesWithNothingExtracted:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("name", ["plain.json", "results/nested.json"])
+@pytest.mark.parametrize("name", ["plain.json", "results/nested.json", "./here.json"])
 def test_results_are_saved_wherever_the_output_name_points(tmp_path: Path, monkeypatch, name: str) -> None:
     """A path, as the report examples write it, must not throw a finished run away."""
     monkeypatch.chdir(tmp_path)
@@ -887,6 +899,6 @@ def test_results_are_saved_wherever_the_output_name_points(tmp_path: Path, monke
 
     saved = orchestrator.save_results({"overall": {}}, name)
 
-    expected = tmp_path / ("out/plain.json" if name == "plain.json" else "results/nested.json")
+    expected = tmp_path / ("out/plain.json" if name == "plain.json" else name)
     assert saved.resolve() == expected
     assert json.loads(expected.read_text()) == {"overall": {}}

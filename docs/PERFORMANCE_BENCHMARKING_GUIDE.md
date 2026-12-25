@@ -36,8 +36,9 @@ uv run data-ingestor benchmark -p pymupdf -p pymupdf4llm -o baseline.json
 uv run data-ingestor benchmark-report results/baseline.json --format all
 ```
 
-Documents are parsed one at a time. The command exits 1 if the annotations or documents are missing, or if
-no document succeeded. A value of `-o` with a folder in it is a path; a bare name is saved in `--output-dir`.
+Documents are parsed one at a time. The command exits 1 if the annotations or documents are missing, if a
+dataset named with `-d` cannot run, or if any parser succeeded on no document. A value of `-o` with a folder
+in it (`./baseline.json` too) is a path; a bare name is saved in `--output-dir`.
 
 | Metric | Reported when | Meaning |
 |---|---|---|
@@ -47,8 +48,8 @@ no document succeeded. A value of `-o` with a folder in it is a path; a bare nam
 
 DocLayNet itself has no reading order, so its runs report `layout_f1` only. It is not mAP: the parsers give no
 confidence scores to rank by. PyMuPDF4LLM gives no boxes, so only its parse time and success rate are recorded.
-A page nothing is read from, such as a picture with no text layer, is a failed document that scores 0 in
-`layout_f1` for a parser with boxes.
+A page the parser fails on or reads nothing from, such as a picture with no text layer, is a failed document
+that scores 0 in `layout_f1` for a parser with boxes.
 Parse time covers the parser alone and is averaged over successful documents.
 
 No benchmark scores text yet; `calculate_cer` is available for that. BLEU, chrF, TEDS, cell match and header

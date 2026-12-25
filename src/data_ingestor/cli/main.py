@@ -632,19 +632,26 @@ def benchmark(
 
         # Find out now, not after the run, that the results have nowhere to go
         if output:
-            orchestrator.output_path(output).parent.mkdir(parents=True, exist_ok=True)
+            target = orchestrator.output_path(output)
+            if target.is_dir():
+                raise ValueError(f"--output names a directory, not a file: {target}")
+            target.parent.mkdir(parents=True, exist_ok=True)
 
         # Run benchmark
         with console.status("[bold green]Running benchmarks..."):
             results = orchestrator.run()
 
         # Save results
-        output_file = output if output else None
-        saved_path = orchestrator.save_results(results, output_file)
+        saved_path = orchestrator.save_results(results, output or None)
 
+        # One parser's successes must not hide another that measured nothing
         overall = results.get("overall", {})
-        if not overall.get("total_successful"):
-            console.print(f"\n[bold red]Error:[/bold red] No document succeeded. {escape(_first_error(results))}")
+        failures = _parsers_without_a_success(results)
+        if not failures and not overall.get("total_successful"):
+            failures = ["No document succeeded."]
+        if failures:
+            for failure in failures:
+                console.print(f"\n[bold red]Error:[/bold red] {escape(failure)}")
             console.print(f"[cyan]Per-document errors saved to:[/cyan] {saved_path}")
             sys.exit(1)
 
@@ -658,6 +665,13 @@ def benchmark(
         console.print(f"[cyan]Total Time:[/cyan] {overall.get('total_time', 0) / 60:.1f} minutes")
         console.print(f"\n[cyan]Results saved to:[/cyan] {saved_path}")
 
+        for dataset_name, parser_name, parser in _parser_runs(results):
+            if not parser.get("aggregated", {}).get("mean_metrics"):
+                console.print(
+                    f"[yellow]No accuracy metric for {escape(parser_name)} on {escape(dataset_name)}: "
+                    "only its parse time and success rate were measured.[/yellow]",
+                )
+
         console.print("\n[dim]Generate reports with:[/dim]")
         console.print(f"[dim]  data-ingestor benchmark-report {saved_path}[/dim]")
 
@@ -668,16 +682,24 @@ def benchmark(
         sys.exit(1)
 
 
-def _first_error(results: dict[str, Any]) -> str:
-    """The first per-document error in benchmark results, to show why nothing succeeded."""
-    errors = (
-        document["error"]
-        for dataset in results.get("datasets", {}).values()
-        for parser in dataset.get("parsers", {}).values()
-        for document in parser.get("results", [])
-        if document.get("error")
-    )
-    return next(errors, "")
+def _parser_runs(results: dict[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
+    """Each dataset and parser of a benchmark run, with what that parser did on it."""
+    return [
+        (dataset_name, parser_name, parser)
+        for dataset_name, dataset in results.get("datasets", {}).items()
+        for parser_name, parser in dataset.get("parsers", {}).items()
+    ]
+
+
+def _parsers_without_a_success(results: dict[str, Any]) -> list[str]:
+    """One message, with its first document error, for each parser that succeeded on no document."""
+    messages = []
+    for dataset_name, parser_name, parser in _parser_runs(results):
+        if parser.get("aggregated", {}).get("successful_documents"):
+            continue
+        error = next((document["error"] for document in parser.get("results", []) if document.get("error")), "")
+        messages.append(f"No document succeeded for {parser_name} on {dataset_name}. {error}".rstrip())
+    return messages
 
 
 @cli.command()

@@ -11,6 +11,7 @@ The orchestrator manages the complete benchmarking workflow:
 
 import json
 import logging
+import os
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -91,6 +92,9 @@ class BenchmarkOrchestrator:
 
         self.dataset_config = self._load_dataset_config(config_path)
 
+        # Datasets asked for by name must all run; the ones only listed in the config may be skipped
+        self._requested_datasets = datasets
+
         # Setup benchmark configuration
         if datasets is None:
             datasets = list(self.dataset_config.get("datasets", {}).keys())
@@ -157,6 +161,7 @@ class BenchmarkOrchestrator:
                 continue
 
             if dataset_name != "doclaynet":
+                self.setup_errors.append(f"{dataset_name} is not a supported dataset (only doclaynet is)")
                 logger.warning(
                     f"Unknown dataset type: {dataset_name}. Only 'doclaynet' is supported in Phase 1.",
                 )
@@ -202,14 +207,23 @@ class BenchmarkOrchestrator:
             }
 
         Raises:
-            RuntimeError: If no evaluators are initialized
+            RuntimeError: If no evaluators are initialized, a requested dataset cannot run,
+                or a parser cannot start
+            ValueError: If a parser name is unknown
             FileNotFoundError: If a dataset has no documents
         """
+        details = "; ".join(self.setup_errors)
         if not self.evaluators:
-            details = "; ".join(self.setup_errors)
             raise RuntimeError(
                 f"No evaluators initialized. Check dataset configuration. {details}".rstrip(),
             )
+        missing = [name for name in self._requested_datasets or [] if name not in self.evaluators]
+        if missing:
+            raise RuntimeError(f"Cannot benchmark {', '.join(missing)}. {details}".rstrip())
+
+        # A mistyped second parser must not throw away what the first one measured
+        for parser_name in self.config.parsers:
+            self.runner.create_parser(parser_name)
 
         logger.info("=" * 80)
         logger.info("Starting benchmark run")
@@ -220,7 +234,7 @@ class BenchmarkOrchestrator:
         results = {
             "metadata": {
                 "timestamp": start_time.isoformat(),
-                "datasets": self.config.datasets,
+                "datasets": list(self.evaluators),
                 "parsers": self.config.parsers,
             },
             "datasets": {},
@@ -458,8 +472,10 @@ class BenchmarkOrchestrator:
 
     def output_path(self, output_file: str) -> Path:
         """Where results go: a bare name is in the output directory, anything with a folder is a path."""
-        path = Path(output_file)
-        return path if path.parent != Path() else self.config.output_dir / path
+        # The text decides: Path() would drop the "./" that says "here"
+        if "/" in output_file or os.sep in output_file:
+            return Path(output_file)
+        return self.config.output_dir / output_file
 
     def load_results(self, results_file: Path) -> dict:
         """

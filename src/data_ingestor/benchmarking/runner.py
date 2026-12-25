@@ -11,8 +11,9 @@ from pathlib import Path
 
 from tqdm import tqdm
 
+from data_ingestor.core.base import BaseParser
 from data_ingestor.core.config import Settings
-from data_ingestor.core.exceptions import NoExtractableTextError
+from data_ingestor.core.exceptions import ParserError
 from data_ingestor.core.models import Document, DocumentFormat
 from data_ingestor.evaluation.base import BaseEvaluator
 from data_ingestor.evaluation.models import EvaluationResult, MetricScore
@@ -70,20 +71,9 @@ class BenchmarkRunner:
         router = DocumentRouter(self.settings)
 
         # Register only the requested parser
-        if parser_name not in self.available_parsers:
-            raise ValueError(
-                f"Unknown parser: {parser_name}. Available: {', '.join(self.available_parsers.keys())}",
-            )
-
-        parser_class = self.available_parsers[parser_name]
-        parser_config = self.settings.get_parser_config(parser_name)
-
-        try:
-            parser = parser_class(parser_config)
-            router.parser_registry.register(parser, [DocumentFormat.PDF])
-            logger.info(f"Registered {parser_class.__name__} for PDF processing")
-        except Exception as e:
-            raise RuntimeError(f"Failed to initialize {parser_name}: {e}")
+        parser = self.create_parser(parser_name)
+        router.parser_registry.register(parser, [DocumentFormat.PDF])
+        logger.info(f"Registered {type(parser).__name__} for PDF processing")
 
         logger.info(f"Processing {len(document_files)} documents...")
 
@@ -100,6 +90,30 @@ class BenchmarkRunner:
 
         logger.info(f"Completed processing {len(results)} documents")
         return results
+
+    def create_parser(self, parser_name: str) -> BaseParser:
+        """
+        Build the named parser from the settings.
+
+        Args:
+            parser_name: "pymupdf", "pymupdf4llm" or "marker"
+
+        Returns:
+            The parser
+
+        Raises:
+            ValueError: If the name is unknown
+            RuntimeError: If the parser cannot be initialized
+        """
+        if parser_name not in self.available_parsers:
+            raise ValueError(
+                f"Unknown parser: {parser_name}. Available: {', '.join(self.available_parsers.keys())}",
+            )
+
+        try:
+            return self.available_parsers[parser_name](self.settings.get_parser_config(parser_name))
+        except Exception as e:
+            raise RuntimeError(f"Failed to initialize {parser_name}: {e}") from e
 
     def _process_document(
         self,
@@ -152,10 +166,12 @@ class BenchmarkRunner:
 
             return result
 
-        except NoExtractableTextError as e:
+        except ParserError as e:
             logger.error(f"Error processing {doc_id}: {e}")
             result = self._failure(doc_id, evaluator, e)
-            result.metrics = self._scores_for_nothing(doc_file, doc_id, e.parser_name, evaluator)
+            # It failed on the page or read nothing: a miss, or failing would score better than trying
+            parser_class = self.available_parsers[parser_name].__name__
+            result.metrics = self._scores_for_nothing(doc_file, doc_id, parser_class, evaluator)
             return result
 
         except Exception as e:
