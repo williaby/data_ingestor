@@ -35,7 +35,16 @@ echo "Compiling Python fuzz targets with compile_python_fuzzer..."
 
 compile_python_fuzzer fuzz/fuzz_pdf_parser.py
 compile_python_fuzzer fuzz/fuzz_document_router.py
-compile_python_fuzzer fuzz/fuzz_chunker.py
+# Each fuzzer is one bundled file, so what is loaded by name or read from disk has to be listed.
+# tiktoken finds its encodings through a plugin package and downloads them on first use: bundle
+# both, so the chunker fuzzer needs no network.
+export TIKTOKEN_CACHE_DIR="$WORK/tiktoken_cache"
+python3 -c 'import tiktoken; tiktoken.get_encoding("cl100k_base")'
+compile_python_fuzzer fuzz/fuzz_chunker.py \
+    --hidden-import=tiktoken_ext --hidden-import=tiktoken_ext.openai_public \
+    --add-data "$TIKTOKEN_CACHE_DIR:tiktoken_cache"
+# docling-core's serializers read latex2mathml's symbol table at import
+compile_python_fuzzer fuzz/fuzz_docling_mapper.py --collect-data latex2mathml
 
 echo "=== Fuzzing Build Complete ==="
 echo "Fuzz targets in $OUT:"

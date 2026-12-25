@@ -1,94 +1,106 @@
 #!/usr/bin/env python3
-"""Fuzzing harness for DocumentRouter functionality.
+"""Fuzz the document router: format detection, duplicate check and parser fallback.
 
-This fuzzer tests the DocumentRouter for crashes, hangs, and unexpected behavior
-when processing various file types and edge cases.
-
-Target Areas:
-- Format detection (libmagic, mimetypes, extension fallback)
-- Parser selection and fallback chains
-- Deduplication logic
-- Error handling for unsupported formats
-- Hash computation for various inputs
+Arbitrary bytes, or a damaged copy of a small valid PDF, go in under a chosen extension. A first
+parser that cannot read the file may stand before the PDF parser. The router may refuse a file with a DataIngestorError. Anything else is a
+finding, also when the router or the parser caught it (see hidden_errors).
 """
 
+import contextlib
 import sys
 import tempfile
 from pathlib import Path
 
 import atheris
+import pymupdf
 
-# Instrument imports before importing target code
 with atheris.instrument_imports():
+    from hidden_errors import surfaced_errors
+
+    from data_ingestor.core.base import BaseParser
+    from data_ingestor.core.exceptions import DataIngestorError, ParserError
+    from data_ingestor.core.models import Document, DocumentFormat, ParserResult
     from data_ingestor.parsers.pdf_parser import PyMuPDFParser
-    from data_ingestor.pipeline.router import DocumentRouter, ParserRegistry
+    from data_ingestor.pipeline.router import DocumentRouter
+
+EXTENSIONS = (".pdf", ".docx", ".html", ".txt", ".xml", ".json", ".md", "")
+# What a parser tried before PyMuPDFParser does; "" is no such parser
+FIRST_CHOICES = ("", "raises", "fails", "finds nothing")
+
+
+class FirstChoice(BaseParser):
+    """A preferred parser that cannot read the file, so that the router has to fall back."""
+
+    def __init__(self, outcome: str) -> None:
+        super().__init__({"priority": 1})
+        self.outcome = outcome
+
+    def supports_format(self, document_format: DocumentFormat) -> bool:
+        return document_format == DocumentFormat.PDF
+
+    def health_check(self) -> bool:
+        return True
+
+    def parse(self, document: Document) -> ParserResult:
+        if self.outcome == "raises":
+            raise ParserError(message="cannot read this file", parser_name=self.name)
+        return ParserResult(success=self.outcome == "finds nothing", parser_name=self.name, processing_time=0.0)
+
+
+def _base_pdf() -> bytes:
+    with pymupdf.open() as pdf:
+        pdf.new_page().insert_text((72, 72), "Body text of a made-up document.")
+        return pdf.tobytes()
+
+
+# Arbitrary bytes almost never make a PDF with text, so damaged copies of this one reach the parser
+BASE_PDF = _base_pdf()
+
+# Damaged files are the point: printing MuPDF's complaint about each one would bury the log
+pymupdf.TOOLS.mupdf_display_errors(False)
+pymupdf.TOOLS.mupdf_display_warnings(False)
 
 
 def TestOneInput(data: bytes) -> None:
-    """Fuzz target for DocumentRouter.
+    """Route one file of arbitrary content, twice, so the duplicate check runs too."""
+    fdp = atheris.FuzzedDataProvider(data)
+    extension = EXTENSIONS[fdp.ConsumeIntInRange(0, len(EXTENSIONS) - 1)]
+    first_choice = FIRST_CHOICES[fdp.ConsumeIntInRange(0, len(FIRST_CHOICES) - 1)]
+    if fdp.ConsumeBool():
+        content = bytearray(BASE_PDF)
+        for _ in range(fdp.ConsumeIntInRange(0, 16)):
+            content[fdp.ConsumeIntInRange(0, len(content) - 1)] = fdp.ConsumeIntInRange(0, 255)
+    else:
+        content = bytearray(fdp.ConsumeBytes(fdp.remaining_bytes()))
 
-    Args:
-        data: Arbitrary byte sequence to use as file input
-    """
-    # Skip inputs that are too small
-    if len(data) < 4:
-        return
+    router = DocumentRouter()
+    router.parser_registry.register(PyMuPDFParser(), [DocumentFormat.PDF])
+    if first_choice:
+        router.parser_registry.register(FirstChoice(first_choice), [DocumentFormat.PDF])
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / f"input{extension}"
+        path.write_bytes(bytes(content))
+        with surfaced_errors(), contextlib.suppress(DataIngestorError):
+            router.process_document(path)
+            router.process_document(path)
 
-    # Extract file extension hint from first 2 bytes (modulo common extensions)
-    extensions = [".pdf", ".docx", ".html", ".txt", ".xml", ".json", ".md"]
-    ext_idx = data[0] % len(extensions)
-    extension = extensions[ext_idx]
 
-    try:
-        # Create temporary file with fuzzed data
-        with tempfile.NamedTemporaryFile(suffix=extension, delete=False) as tmp_file:
-            tmp_path = Path(tmp_file.name)
-            tmp_file.write(data)
-
-        try:
-            # Initialize router with PDF parser
-            registry = ParserRegistry()
-            pdf_parser = PyMuPDFParser()
-            registry.register(pdf_parser, [pdf_parser.supports_format])
-
-            router = DocumentRouter(parser_registry=registry)
-
-            # Test format detection
-            try:
-                detected_format = router._detect_format(tmp_path)
-                _ = detected_format.value if detected_format else None
-            except Exception:  # nosec B110
-                pass
-
-            # Test deduplication hash computation
-            try:
-                file_hash = router._compute_hash(tmp_path)
-                _ = len(file_hash)
-            except Exception:  # nosec B110
-                pass
-
-            # Test document processing (most likely to trigger crashes)
-            try:
-                result = router.process_document(tmp_path)
-                if result:
-                    _ = result.status
-                    _ = len(result.elements) if result.elements else 0
-            except Exception:  # nosec B110
-                # Expected for unsupported formats and malformed inputs
-                pass
-
-        finally:
-            # Clean up temporary file
-            if tmp_path.exists():
-                tmp_path.unlink()
-
-    except Exception:  # nosec B110
-        # Catch all exceptions - fuzzer should not crash on invalid input
-        pass
+def check_base_pdf() -> None:
+    """Route the undamaged file: if no parse succeeded, every failure would pass for a refused file."""
+    router = DocumentRouter()
+    router.parser_registry.register(PyMuPDFParser(), [DocumentFormat.PDF])
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "base.pdf"
+        path.write_bytes(BASE_PDF)
+        document, _ = router.process_document(path)
+    if not document.elements:
+        msg = "the undamaged PDF was routed to an empty document"
+        raise AssertionError(msg)
 
 
 def main() -> None:
-    """Main entry point for fuzzer."""
+    """Run the fuzzer."""
+    check_base_pdf()
     atheris.Setup(sys.argv, TestOneInput)
     atheris.Fuzz()
 
