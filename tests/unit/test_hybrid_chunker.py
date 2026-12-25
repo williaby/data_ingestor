@@ -3,12 +3,27 @@
 import logging
 import subprocess
 import sys
+import traceback
 import warnings
 from typing import Any
 
 import pytest
 from docling_core.transforms.chunker.base import BaseChunk, BaseMeta
 from docling_core.transforms.chunker.hybrid_chunker import HybridChunker
+from docling_core.types.doc import (
+    ContentLayer,
+    DoclingDocument,
+    FloatingItem,
+    GraphCell,
+    GraphCellLabel,
+    GraphData,
+    GraphLink,
+    GraphLinkLabel,
+    GroupLabel,
+    RichTableCell,
+    TableCell,
+    TableData,
+)
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
@@ -21,11 +36,17 @@ from data_ingestor.core.config import Settings
 from data_ingestor.core.exceptions import ChunkingError, UnsupportedDocumentError
 from data_ingestor.core.models import Document, DocumentFormat
 from tests.docling_fixtures import (
+    BROKEN_REFS,
     WordTokenizer,
+    blank_docling,
+    build_broken_ref_docling_json,
     build_large_table_docling_json,
     build_long_heading_docling_json,
     build_multi_page_section_docling_json,
     build_sample_docling_json,
+    build_table_docling_json,
+    page_prov,
+    sentence_block,
 )
 
 pytestmark = pytest.mark.unit
@@ -98,6 +119,45 @@ def test_tree_without_any_page_is_unsupported_not_retryable() -> None:
     document = _document(build_sample_docling_json(with_pages=False))
     with pytest.raises(UnsupportedDocumentError, match="no page numbers"):
         HybridDocumentChunker(WordTokenizer()).chunk_document(document)
+
+
+def test_tree_with_only_some_pages_missing_stays_a_chunking_error() -> None:
+    doc = blank_docling(pages=1)
+    doc.add_heading("Paged", prov=page_prov(1))
+    doc.add_text(label="text", text="with a page", prov=page_prov(1))
+    doc.add_heading("Unpaged")
+    doc.add_text(label="text", text="without a page")
+
+    with pytest.raises(ChunkingError, match="no page provenance") as excinfo:
+        HybridDocumentChunker(WordTokenizer()).chunk_document(_document(doc.export_to_dict()))
+    assert not isinstance(excinfo.value, UnsupportedDocumentError)
+
+
+@pytest.mark.parametrize("where", sorted(BROKEN_REFS))
+def test_malformed_tree_is_a_chunking_error_without_document_text(where: str) -> None:
+    document = Document(
+        format=DocumentFormat.PDF,
+        metadata={**DOC_META, DOCLING_JSON_KEY: build_broken_ref_docling_json(where)},
+    )
+    with pytest.raises(ChunkingError) as excinfo:
+        HybridDocumentChunker(WordTokenizer()).chunk_document(document)
+    assert "SECRET-DOCUMENT-TEXT" not in "".join(traceback.format_exception(excinfo.value))
+
+
+@pytest.mark.parametrize("error", [ValueError, KeyError, RecursionError])
+def test_docling_core_failure_is_a_chunking_error_without_document_text(
+    monkeypatch: pytest.MonkeyPatch,
+    error: type[Exception],
+) -> None:
+    """docling-core can raise mid-walk, and some of its messages quote a piece of the text."""
+
+    def failing_chunk(self: HybridChunker, dl_doc: Any, **_: Any):
+        raise error("SECRET-DOCUMENT-TEXT")
+
+    monkeypatch.setattr(HybridChunker, "chunk", failing_chunk)
+    with pytest.raises(ChunkingError, match=error.__name__) as excinfo:
+        HybridDocumentChunker(WordTokenizer()).chunk_document(_document())
+    assert "SECRET-DOCUMENT-TEXT" not in "".join(traceback.format_exception(excinfo.value))
 
 
 def test_chunks_carry_required_metadata() -> None:
@@ -193,20 +253,228 @@ def test_large_table_under_a_heading_respects_token_cap() -> None:
     assert "r39c2" in cells  # no row was lost
 
 
+def _table_chunks(
+    rows: list[list[str]],
+    cap: int,
+    caption: str | None = None,
+    header_rows: tuple[int, ...] = (0,),
+) -> list[str]:
+    document = _document(build_table_docling_json(rows, caption=caption, header_rows=header_rows))
+    chunks = HybridDocumentChunker(WordTokenizer(max_tokens=cap)).chunk_document(document)
+    assert all(chunk.token_count is not None and chunk.token_count <= cap for chunk in chunks)
+    return [chunk.content for chunk in chunks]
+
+
 @pytest.mark.parametrize("cap", [32, 64])
 def test_split_table_keeps_every_cell_whole(cap: int) -> None:
-    """A split table must not be cut inside a cell or gain Markdown table syntax."""
+    """Every row of a split table stays whole in one chunk, under the column headers."""
     rows, cols = 40, 3
     chunks = HybridDocumentChunker(WordTokenizer(max_tokens=cap)).chunk_document(
         _document(build_large_table_docling_json(rows=rows, cols=cols, heading_words=7)),
     )
 
     assert len(chunks) > 1
-    assert not any("|" in chunk.content for chunk in chunks)
     for row in range(1, rows):
-        for col in range(1, cols):
-            cell = f"r{row}c0, h{col} = r{row}c{col}"
-            assert any(cell in chunk.content for chunk in chunks), cell
+        line = "| " + " | ".join(f"r{row}c{col}" for col in range(cols)) + " |"
+        holding = [chunk.content for chunk in chunks if line in chunk.content.split("\n")]
+        assert holding, line
+        assert "| h0 | h1 | h2 |" in holding[0].split("\n")
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [["Notes"], ["alpha"], ["beta"]],
+        [["Payer", "Amount"], ["Example Bank", "55"]],
+        [["", "2023"], ["", "55"], ["Tax", "4"]],
+        [["Name", "Jane"]],
+    ],
+    ids=["one-column", "first-column-header", "blank-labels", "header-only"],
+)
+def test_small_table_keeps_every_cell_text(rows: list[list[str]]) -> None:
+    text = "\n".join(_table_chunks(rows, cap=64))
+    assert "| " + " | ".join(rows[0]) + " |" in text
+    for row in rows:
+        assert all(cell in text for cell in row), row
+
+
+@pytest.mark.parametrize("cap", [32, 64])
+def test_row_wider_than_the_cap_keeps_row_and_column_labels_on_every_value(cap: int) -> None:
+    header = ["Item", *(f"column{col}" for col in range(1, 30)), "Unused"]
+    rows = [header, *([f"row{row}", *(f"v{row}_{col}" for col in range(1, 30)), ""] for row in (1, 2))]
+    chunks = _table_chunks(rows, cap=cap)
+
+    lines = [line for chunk in chunks for line in chunk.split("\n")]
+    for row in (1, 2):
+        assert f"Item = row{row}" in lines
+        for col in range(1, 30):
+            assert f"row{row}, column{col} = v{row}_{col}" in lines
+    assert "Unused" in lines  # a header with no value under it is still text of the document
+
+
+def test_cell_longer_than_the_cap_repeats_its_labels_on_every_part() -> None:
+    words = [f"word{i}" for i in range(150)]
+    chunks = _table_chunks([["Term", "Definition", "Fee"], ["Alpha", " ".join(words), "55"]], cap=32)
+
+    parts = [line for chunk in chunks for line in chunk.split("\n") if "word" in line]
+    assert len(parts) > 1
+    assert all(part.startswith("Alpha, Definition = ") for part in parts)
+    assert " ".join(part.split(" = ", 1)[1].strip() for part in parts).split() == words
+    assert any("Alpha, Fee = 55" in chunk for chunk in chunks)
+
+
+def test_oversized_row_label_is_not_repeated_but_not_lost() -> None:
+    label = [f"label{i}" for i in range(60)]
+    chunks = _table_chunks([["Item", "Fee"], [" ".join(label), "55"]], cap=32)
+
+    words = " ".join(chunks).split()
+    assert set(label) <= set(words)
+    assert "55" in words
+
+
+def test_long_caption_does_not_separate_values_from_column_headers() -> None:
+    caption = " ".join(f"note{i}" for i in range(40))
+    rows = [["Payer", "Amount"], *([f"bank{i}", f"amount{i}"] for i in range(30))]
+    chunks = _table_chunks(rows, cap=32, caption=caption)
+
+    text = " ".join(chunks).split()
+    assert {f"note{i}" for i in range(40)} <= set(text)
+    for i in range(30):
+        row, labelled = f"| bank{i} | amount{i} |", f"bank{i}, Amount = amount{i}"
+        assert any(labelled in chunk or (row in chunk and "| Payer | Amount |" in chunk) for chunk in chunks), i
+
+
+@pytest.mark.parametrize("header_rows", [(0, 1, 2), (0, 1, 2, 3)], ids=["some-data-rows", "every-row"])
+def test_data_rows_marked_as_header_lose_no_value(header_rows: tuple[int, ...]) -> None:
+    """Joined into one header row, equal values under each other would be written once."""
+    rows = [["Box", "2023"], ["1", "0.00"], ["2", "0.00"], ["3", "0.00"]]
+    lines = "\n".join(_table_chunks(rows, cap=64, header_rows=header_rows)).split("\n")
+    for row in rows:
+        assert "| " + " | ".join(row) + " |" in lines
+
+
+@pytest.mark.parametrize(
+    ("header_row", "header"),
+    [(1, "| Wage statement - Payer | Box | Amount |"), (5, "| Wage statement |  |  |")],
+    ids=["below-a-title-row", "far-down"],
+)
+def test_split_table_repeats_column_names_when_row_0_is_not_marked(header_row: int, header: str) -> None:
+    """An empty header row would be repeated in place of the column names."""
+    rows = [["Wage statement", "", ""], ["Payer", "Box", "Amount"]]
+    rows += [[f"bank{i}", f"box{i}", f"amount{i}"] for i in range(12)]
+
+    chunks = _table_chunks(rows, cap=32, header_rows=(header_row,))
+
+    assert len(chunks) > 1
+    assert all(header in chunk.split("\n") for chunk in chunks)
+
+
+def test_title_rows_and_a_partly_marked_header_row_are_repeated_whole() -> None:
+    """The model can flag one cell of the header row only; the other column names must not be dropped."""
+    rows = [["Wage statement", "", ""], ["Payer", "Box", "Amount"]]
+    rows += [[f"bank{i}", f"box{i}", f"amount{i}"] for i in range(12)]
+    tree = build_table_docling_json(rows, header_rows=())
+    for cell in tree["tables"][0]["data"]["table_cells"]:
+        cell["column_header"] = (cell["start_row_offset_idx"], cell["start_col_offset_idx"]) == (1, 1)
+
+    chunks = HybridDocumentChunker(WordTokenizer(max_tokens=32)).chunk_document(_document(tree))
+
+    assert len(chunks) > 1
+    assert all("| Wage statement - Payer | Box | Amount |" in chunk.content.split("\n") for chunk in chunks)
+
+
+def test_stray_header_mark_in_a_data_row_does_not_repeat_that_row() -> None:
+    rows = [["Payer", "Box", "Amount"]] + [[f"bank{i}", f"box{i}", f"amount{i}"] for i in range(12)]
+    tree = build_table_docling_json(rows, header_rows=())
+    for cell in tree["tables"][0]["data"]["table_cells"]:
+        cell["column_header"] = (cell["start_row_offset_idx"], cell["start_col_offset_idx"]) == (1, 1)
+
+    chunks = HybridDocumentChunker(WordTokenizer(max_tokens=32)).chunk_document(_document(tree))
+
+    assert len(chunks) > 1
+    assert sum("bank0" in chunk.content for chunk in chunks) == 1
+
+
+@pytest.mark.parametrize(
+    "note",
+    ["| Account total 55", "| note | detail | extra |", "| note | detail |"],
+    ids=["no-closing-pipe", "more-columns", "same-columns"],
+)
+def test_footnote_that_starts_with_a_pipe_is_not_read_as_a_table_row(note: str) -> None:
+    # A row wider than the cap makes the table be rewritten cell by cell
+    rows = [["Payer", "Amount"], ["Bank " + "very long name " * 12, "100"]]
+    tree = build_table_docling_json(rows, footnote=note)
+
+    chunks = HybridDocumentChunker(WordTokenizer(max_tokens=24)).chunk_document(_document(tree))
+
+    assert note in [line for chunk in chunks for line in chunk.content.split("\n")]
+
+
+@pytest.mark.parametrize("opening", ["The amounts below", "| The amounts below"], ids=["plain", "pipe"])
+def test_footnote_longer_than_the_cap_costs_the_table_no_column(opening: str) -> None:
+    """docling-core would read it as a row too wide for the header, and split the table by columns."""
+    note = opening + " " + " ".join(f"w{i}" for i in range(60))
+    tree = build_table_docling_json([["Payer", "Amount"], ["Bank", "100"]], footnote=note)
+
+    chunks = HybridDocumentChunker(WordTokenizer(max_tokens=32)).chunk_document(_document(tree))
+
+    assert all(chunk.token_count is not None and chunk.token_count <= 32 for chunk in chunks)
+    lines = "\n".join(chunk.content for chunk in chunks).split("\n")
+    assert "| Payer | Amount |" in lines
+    assert "| Bank | 100 |" in lines
+    assert set(note.split()) <= set(" ".join(lines).split())
+
+
+@pytest.mark.parametrize("line_break", ["\r", "\r\n", "\x0c", "\u2028"], ids=["cr", "crlf", "form-feed", "u2028"])
+def test_line_break_characters_in_a_cell_do_not_split_its_row(line_break: str) -> None:
+    descriptions = [(" ".join([f"a{i}"] * (i % 5 + 1)), " ".join([f"b{i}"] * (i % 3 + 1))) for i in range(20)]
+    rows = [["Payer", "Description", "Amount"]]
+    rows += [[f"bank{i}", first + line_break + second, f"amount{i}"] for i, (first, second) in enumerate(descriptions)]
+
+    lines = "\n".join(_table_chunks(rows, cap=40)).split("\n")
+
+    for i, (first, second) in enumerate(descriptions):
+        assert f"| bank{i} | {first} {second} | amount{i} |" in lines
+
+
+@pytest.mark.parametrize("columns", [1, 50])
+def test_one_row_table_wider_than_the_cap_is_split_between_words(columns: int) -> None:
+    words = [f"word{i}" for i in range(50)]
+    row = [" ".join(words)] if columns == 1 else words
+
+    chunks = _table_chunks([row], cap=16)
+
+    assert " ".join(chunks).split() == ["Schedule", *words] or [w for c in chunks for w in c.split()[1:]] == words
+    assert all("|" not in chunk for chunk in chunks)
+
+
+def test_caption_is_kept_when_its_picture_shares_a_chunk_with_a_table() -> None:
+    """A list group is one chunk, split item by item, and a caption is empty when serialized on its own."""
+    doc = blank_docling(pages=1)
+    group = doc.add_list_group()
+    doc.add_list_item(sentence_block("item", 10), parent=group, prov=page_prov(1))
+    picture = doc.add_picture(parent=group, prov=page_prov(1))
+    for label, texts in (("caption", picture.captions), ("footnote", picture.footnotes)):
+        texts.append(doc.add_text(label=label, text=f"the {label}", parent=picture, prov=page_prov(1)).get_ref())
+    cells = [
+        TableCell(
+            text=f"r{row}c{col}",
+            start_row_offset_idx=row,
+            end_row_offset_idx=row + 1,
+            start_col_offset_idx=col,
+            end_col_offset_idx=col + 1,
+            column_header=row == 0,
+        )
+        for row in range(8)
+        for col in range(2)
+    ]
+    doc.add_table(data=TableData(num_rows=8, num_cols=2, table_cells=cells), parent=group, prov=page_prov(1))
+
+    text = "\n".join(content for content, _, _, _ in _cited(doc, cap=16))
+
+    assert text.count("the caption") == 1
+    assert text.count("the footnote") == 1
+    assert all(f"| r{row}c0 | r{row}c1 |" in text for row in range(8))
 
 
 def test_chunk_that_cannot_be_brought_under_the_cap_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -263,6 +531,263 @@ def test_split_chunk_reports_the_whole_page_range_of_its_items() -> None:
     chunks = HybridDocumentChunker(WordTokenizer(max_tokens=128)).chunk_document(document)
     assert len(chunks) == 1
     assert (chunks[0].metadata["page_start"], chunks[0].metadata["page_end"]) == (1, 2)
+
+
+def _cited(doc: DoclingDocument, cap: int = 64) -> list[tuple[str, int, int, list[str]]]:
+    """Text, page range and section hierarchy of every chunk."""
+    chunks = HybridDocumentChunker(WordTokenizer(max_tokens=cap)).chunk_document(_document(doc.export_to_dict()))
+    assert all(chunk.token_count is not None and chunk.token_count <= cap for chunk in chunks)
+    return [(c.content, c.start_page, c.end_page, c.metadata["section_hierarchy"]) for c in chunks]
+
+
+def test_text_inside_a_picture_reaches_a_chunk_with_its_page() -> None:
+    doc = blank_docling(pages=2)
+    heading = doc.add_heading("Wages", prov=page_prov(1))
+    doc.add_text(label="text", text="before the picture", parent=heading, prov=page_prov(1))
+    picture = doc.add_picture(parent=heading, prov=page_prov(2))
+    doc.add_text(label="text", text="wages 50000", parent=picture, prov=page_prov(2))
+    doc.add_text(label="caption", text="scanned stub", parent=picture, prov=page_prov(2))
+
+    assert _cited(doc) == [("Wages\nbefore the picture\nwages 50000\nscanned stub", 1, 2, ["Wages"])]
+
+
+@pytest.mark.parametrize("cap", [8, 64])
+def test_picture_with_caption_and_footnote_keeps_both(cap: int) -> None:
+    doc = blank_docling(pages=1)
+    caption = doc.add_text(label="caption", text=sentence_block("caption", 6), prov=page_prov(1))
+    footnote = doc.add_text(label="footnote", text=sentence_block("footnote", 6), prov=page_prov(1))
+    picture = doc.add_picture(prov=page_prov(1), caption=caption)
+    picture.footnotes.append(footnote.get_ref())
+
+    words = " ".join(text for text, _, _, _ in _cited(doc, cap=cap)).split()
+
+    assert words == f"{caption.text} {footnote.text}".split()
+
+
+def _add_floating_item(doc: DoclingDocument, kind: str) -> FloatingItem:
+    graph = GraphData(cells=[GraphCell(label=GraphCellLabel.KEY, cell_id=0, text="Payer", orig="Payer")], links=[])
+    cell = TableCell(
+        text="Payer",
+        start_row_offset_idx=0,
+        end_row_offset_idx=1,
+        start_col_offset_idx=0,
+        end_col_offset_idx=1,
+    )
+    if kind == "table":
+        return doc.add_table(data=TableData(num_rows=1, num_cols=1, table_cells=[cell]), prov=page_prov(1))
+    if kind == "code":
+        return doc.add_code(text="total = 1", prov=page_prov(1))
+    if kind == "picture":
+        return doc.add_picture(prov=page_prov(1))
+    if kind == "key_value":
+        return doc.add_key_values(graph=graph, prov=page_prov(1))
+    return doc.add_form(graph=graph, prov=page_prov(1))
+
+
+@pytest.mark.parametrize("kind", ["table", "code", "picture", "key_value", "form"])
+def test_caption_and_footnote_of_any_figure_or_region_reach_a_chunk_once(kind: str) -> None:
+    doc = blank_docling(pages=1)
+    caption = doc.add_text(label="caption", text="the caption", prov=page_prov(1))
+    footnote = doc.add_text(label="footnote", text="the footnote", prov=page_prov(1))
+    item = _add_floating_item(doc, kind)
+    item.captions.append(caption.get_ref())
+    item.footnotes.append(footnote.get_ref())
+
+    text = "\n".join(content for content, _, _, _ in _cited(doc))
+
+    assert text.count("the caption") == 1
+    assert text.count("the footnote") == 1
+
+
+def test_heading_inside_a_picture_does_not_title_the_text_after_it() -> None:
+    doc = blank_docling(pages=1)
+    heading = doc.add_heading("Findings", prov=page_prov(1))
+    picture = doc.add_picture(parent=heading, prov=page_prov(1))
+    doc.add_heading("Chart label", parent=picture, prov=page_prov(1))
+    doc.add_text(label="text", text="after the picture", parent=heading, prov=page_prov(1))
+
+    assert _cited(doc) == [("Findings\nChart label\nafter the picture", 1, 1, ["Findings"])]
+
+
+def test_heading_followed_by_a_heading_of_the_same_level_reaches_a_chunk() -> None:
+    doc = blank_docling(pages=4)
+    doc.add_title("Letter", prov=page_prov(1))
+    doc.add_heading("Taxpayer: Example Person", prov=page_prov(2))
+    doc.add_heading("Signature", prov=page_prov(3))
+    doc.add_text(label="text", text="signed body", prov=page_prov(4))
+
+    # The heading-only chunk cites its own page, not the page of the title above it
+    assert _cited(doc) == [
+        ("Letter\nTaxpayer: Example Person", 2, 2, ["Letter", "Taxpayer: Example Person"]),
+        ("Letter\nSignature\nsigned body", 4, 4, ["Letter", "Signature"]),
+    ]
+
+
+def test_headings_without_body_text_cite_their_own_pages() -> None:
+    doc = blank_docling(pages=3)
+    doc.add_heading("Signature", prov=page_prov(1))
+    doc.add_heading("Signature", prov=page_prov(3))
+    assert _cited(doc) == [("Signature", 1, 3, ["Signature"])]
+
+    doc = blank_docling(pages=2)
+    doc.add_title("Cover", prov=page_prov(1))
+    doc.add_heading("Total due 1234", prov=page_prov(2))
+    assert _cited(doc) == [("Cover\nTotal due 1234", 2, 2, ["Cover", "Total due 1234"])]
+
+
+def test_blank_heading_does_not_move_the_page_of_the_heading_above_it() -> None:
+    doc = blank_docling(pages=3)
+    doc.add_title("Cover letter", prov=page_prov(1))
+    doc.add_heading("", prov=page_prov(2))
+    doc.add_heading("Next", prov=page_prov(3))
+    doc.add_text(label="text", text="body", prov=page_prov(3))
+
+    # The first chunk holds nothing but the title
+    assert _cited(doc) == [
+        ("Cover letter", 1, 1, ["Cover letter", ""]),
+        ("Cover letter\nNext\nbody", 3, 3, ["Cover letter", "Next"]),
+    ]
+
+
+def test_heading_holding_only_an_empty_text_counts_as_blank() -> None:
+    doc = blank_docling(pages=3)
+    doc.add_title("Cover letter", prov=page_prov(1))
+    empty = doc.add_heading("", prov=page_prov(2))
+    doc.add_text(label="text", text="", parent=empty, prov=page_prov(2))
+    doc.add_heading("Next", prov=page_prov(3))
+    doc.add_text(label="text", text="body", prov=page_prov(3))
+
+    text, first_page, last_page, _ = _cited(doc)[0]
+
+    assert (text, first_page, last_page) == ("Cover letter", 1, 1)
+
+
+def test_heading_without_body_that_outlasts_the_cap_is_split_not_dropped() -> None:
+    title, heading = sentence_block("title", 10), sentence_block("head", 100)
+    doc = blank_docling(pages=2)
+    doc.add_title(title, prov=page_prov(1))
+    doc.add_heading(heading, prov=page_prov(2))
+
+    chunks = _cited(doc, cap=32)
+
+    assert all(text.strip() for text, _, _, _ in chunks)
+    assert " ".join(text for text, _, _, _ in chunks).split() == f"{title} {heading}".split()
+    assert {(start, end) for _, start, end, _ in chunks} == {(2, 2)}
+
+
+def test_blank_headings_and_text_make_no_chunk() -> None:
+    doc = blank_docling(pages=1)
+    doc.add_heading("", prov=page_prov(1))
+    doc.add_heading("", level=2, prov=page_prov(1))
+    doc.add_text(label="text", text="   ", prov=page_prov(1))
+    assert _cited(doc) == []
+
+
+_GUARD_LOGGER = "data_ingestor.chunking.hybrid_chunker"
+
+
+def test_text_that_reaches_no_chunk_is_reported_by_count_only(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Whatever docling-core loses, the run says so without quoting the document."""
+    monkeypatch.setattr(HybridChunker, "chunk", lambda self, dl_doc, **_: iter(()))
+    with caplog.at_level(logging.WARNING, logger=_GUARD_LOGGER):
+        HybridDocumentChunker(WordTokenizer()).chunk_document(_document())
+
+    assert [record.getMessage() for record in caplog.records] == [
+        "Document doc-1: 8 text item(s) and 1 table(s) have text that is in no chunk",
+    ]
+
+
+def test_heading_dropped_for_the_token_cap_is_reported(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger=_GUARD_LOGGER):
+        HybridDocumentChunker(WordTokenizer(max_tokens=32)).chunk_document(
+            _document(build_long_heading_docling_json(heading_words=40)),
+        )
+
+    assert "1 text item(s) and 0 table(s) have text that is in no chunk" in caplog.text
+    assert "head0" not in caplog.text
+
+
+def _awkward_tree() -> DoclingDocument:
+    """Content that is split, repeated, nested or left out on purpose: none of it is missing."""
+    doc = blank_docling(pages=2)
+    doc.add_text(label="page_header", text="running header", prov=page_prov(1), content_layer=ContentLayer.FURNITURE)
+    doc.add_text(label="page_footer", text="page 1", prov=page_prov(1), content_layer=ContentLayer.FURNITURE)
+    rich_heading = doc.add_heading("", prov=page_prov(1))
+    inline = doc.add_inline_group(parent=rich_heading)
+    for text in ("Rich", "heading"):
+        doc.add_text(label="text", text=text, parent=inline, prov=page_prov(1))
+    doc.add_text(label="text", text=sentence_block("long", 100), prov=page_prov(1))
+    bullets = doc.add_list_group()
+    bullet = doc.add_list_item("", parent=bullets, prov=page_prov(1))
+    inline = doc.add_inline_group(parent=bullet)
+    for text in ("inline one", "inline two"):
+        doc.add_text(label="text", text=text, parent=inline, prov=page_prov(1))
+    doc.add_code("total = a | b", prov=page_prov(2))
+    table = doc.add_table(data=TableData(num_rows=2, num_cols=2, table_cells=[]), prov=page_prov(2))
+    cell_group = doc.add_group(parent=table, label=GroupLabel.UNSPECIFIED)
+    doc.add_text(label="text", text="rich cell text", parent=cell_group, prov=page_prov(2))
+    spans = [("Item | kind", 0, 0), ("Notes", 0, 1), (sentence_block("cell", 80), 1, 1)]
+    cells: list[TableCell] = [
+        TableCell(
+            text=text,
+            start_row_offset_idx=row,
+            end_row_offset_idx=row + 1,
+            start_col_offset_idx=col,
+            end_col_offset_idx=col + 1,
+            column_header=row == 0,
+        )
+        for text, row, col in spans
+    ]
+    rich = RichTableCell(
+        text="rich cell text",
+        ref=cell_group.get_ref(),
+        start_row_offset_idx=1,
+        end_row_offset_idx=2,
+        start_col_offset_idx=0,
+        end_col_offset_idx=1,
+    )
+    table.data.table_cells = [*cells, rich]
+    return doc
+
+
+def test_complete_chunking_reports_nothing(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger=_GUARD_LOGGER):
+        chunks = _cited(_awkward_tree(), cap=32)
+        _chunks()
+
+    assert chunks
+    assert not caplog.records
+    assert "running header" not in "".join(text for text, _, _, _ in chunks)  # furniture is left out
+
+
+def test_formula_that_was_not_decoded_keeps_the_recognised_text() -> None:
+    doc = blank_docling(pages=1)
+    doc.add_formula(text="", orig="E = mc2", prov=page_prov(1))
+    doc.add_text(label="text", text="body", prov=page_prov(1))
+
+    assert _cited(doc) == [("$$E = mc2$$\nbody", 1, 1, [])]
+
+
+@pytest.mark.parametrize("add", ["add_key_values", "add_form"])
+def test_key_value_and_form_regions_keep_their_text(add: str, caplog: pytest.LogCaptureFixture) -> None:
+    cells = [
+        GraphCell(label=label, cell_id=number, text=text, orig=text)
+        for number, (label, text) in enumerate(
+            [(GraphCellLabel.KEY, "Wages"), (GraphCellLabel.VALUE, "50000"), (GraphCellLabel.KEY, "Box 12")],
+        )
+    ]
+    link = GraphLink(label=GraphLinkLabel.TO_VALUE, source_cell_id=0, target_cell_id=1)
+    doc = blank_docling(pages=1)
+    getattr(doc, add)(graph=GraphData(cells=cells, links=[link]), prov=page_prov(1))
+
+    with caplog.at_level(logging.WARNING, logger=_GUARD_LOGGER):
+        chunks = _cited(doc)
+
+    assert chunks == [("Wages: 50000\nBox 12", 1, 1, [])]
+    assert not caplog.records
 
 
 def _offline_tokenizer() -> PreTrainedTokenizerFast:

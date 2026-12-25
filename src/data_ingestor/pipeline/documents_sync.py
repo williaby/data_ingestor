@@ -9,7 +9,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from data_ingestor.core.config import Settings
 from data_ingestor.core.exceptions import DataIngestorError, DocumentNotFoundError, UnsupportedDocumentError
@@ -30,6 +30,9 @@ from data_ingestor.sources import (
     DocumentRecordError,
     DocumentsApiClient,
 )
+
+if TYPE_CHECKING:  # importing it loads transformers, so the run does that only when it converts something
+    from data_ingestor.chunking import HybridDocumentChunker
 
 logger = logging.getLogger(__name__)
 
@@ -225,6 +228,7 @@ class _Sync:
         self._report = report
         self._file_mode = int(settings.chunks_file_mode, 8)
         self.pending: list[DocumentRecord] = []  # what the second pass converts
+        self._chunker: HybridDocumentChunker | None = None
         self._updated_at: dict[str, datetime] = {}
 
     def note_updated_at(self, records: Iterable[DocumentRecord]) -> None:
@@ -348,6 +352,14 @@ class _Sync:
         logger.info("Unsupported %s", document_id)
         self._report.unsupported.append((document_id, f"{why}{note}"))
 
+    def _shared_chunker(self) -> "HybridDocumentChunker":
+        # Built on first use and kept: loading the tokenizer takes longer than chunking a document
+        if self._chunker is None:
+            from data_ingestor.chunking import HybridDocumentChunker
+
+            self._chunker = HybridDocumentChunker.from_settings(self._settings)
+        return self._chunker
+
     def _convert(
         self,
         current: DocumentRecord,
@@ -375,6 +387,7 @@ class _Sync:
                     downloaded.path,
                     document_id=str(current.id),
                     document_fields=fields,
+                    chunker=self._shared_chunker(),
                 )
             except UnsupportedDocumentError as exc:
                 outcome = exc

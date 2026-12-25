@@ -48,6 +48,7 @@ class Pipeline:
         self.status = "success"
         self.errors: dict[str, Exception] = {}
         self.pageless: set[str] = set()  # converted without page numbers, as a text file is
+        self.tokenizer_loads = 0
         self.on_convert: Callable[[Path], None] | None = None
 
 
@@ -76,6 +77,7 @@ def pipeline(monkeypatch: pytest.MonkeyPatch) -> Pipeline:
             return ConversionResult(tree, state.status, path.name)
 
     def fake_load_tokenizer(_name: str, _max_tokens: int, revision: str | None = None) -> WordTokenizer:
+        state.tokenizer_loads += 1
         return WordTokenizer(max_tokens=64)
 
     monkeypatch.setattr("data_ingestor.conversion.DoclingServeClient", FakeDoclingClient)
@@ -123,6 +125,22 @@ def write_consented_set(out: Path, document: dict[str, Any]) -> None:
 
 
 # --- listing and chunking --------------------------------------------------------------
+
+
+def test_the_tokenizer_is_loaded_once_for_a_whole_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    documents = [make_document(updated_at=T0), make_document(updated_at=T0)]
+    use_api(monkeypatch, FakeDocumentsApi(documents))
+
+    result = run(tmp_path / "out")
+
+    assert result.exit_code == 0, result.output
+    assert len(pipeline.converted) == 2
+    assert pipeline.tokenizer_loads == 1
 
 
 def test_every_listed_document_is_downloaded_chunked_and_written(

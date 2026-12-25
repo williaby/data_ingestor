@@ -1,12 +1,17 @@
 """Convert one file with docling-serve and chunk it into a chunk set."""
 
+from __future__ import annotations
+
 import hashlib
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from data_ingestor.core.config import Settings
-from data_ingestor.core.exceptions import ConversionError
+from data_ingestor.core.exceptions import ChunkingError, ConversionError
 from data_ingestor.core.models import Document, ProcessingStatus
+
+if TYPE_CHECKING:
+    from data_ingestor.chunking import HybridDocumentChunker
 
 
 def file_sha256(path: Path) -> str:
@@ -36,6 +41,7 @@ def build_document_chunk_set(
     document_id: str,
     document_fields: dict[str, Any],
     trace_id: str | None = None,
+    chunker: HybridDocumentChunker | None = None,
 ) -> dict[str, Any]:
     """Convert a file with docling-serve, chunk it, and build its chunk set (nothing is written).
 
@@ -45,13 +51,15 @@ def build_document_chunk_set(
         document_id: Document UUID
         document_fields: Document-level values carried onto every chunk
         trace_id: Pipeline trace UUID, derived from the document ID when omitted
+        chunker: A chunker to reuse, so a caller with many files loads the tokenizer once;
+            built from ``settings`` when omitted
 
     Returns:
         The chunk set, ready for ``write_chunk_set``
 
     Raises:
         ConversionError: If docling-serve fails or reports a partial conversion
-        ChunkingError: If chunking fails or an ID is not a UUID
+        ChunkingError: If chunking fails, yields no chunks, or an ID is not a UUID
     """
     from data_ingestor.chunking import HybridDocumentChunker
     from data_ingestor.conversion import DoclingServeClient, docling_json_to_document
@@ -68,7 +76,13 @@ def build_document_chunk_set(
         conversion_status=result.status,
     )
     require_complete_conversion(document, result.status, file_path.name)
-    chunks = HybridDocumentChunker.from_settings(settings).chunk_document(document)
+    chunks = (chunker or HybridDocumentChunker.from_settings(settings)).chunk_document(document)
+    # #CRITICAL: Data Integrity: a set with no chunks tells the reader to remove what it indexed, so a blank
+    # conversion (an OCR outage, say) must never produce one; only build_withdrawn_chunk_set does
+    # #VERIFY: tests/unit/test_chunk_job.py::test_conversion_without_text_never_replaces_a_stored_set
+    if not chunks:
+        msg = f"conversion of document {document_id} produced no indexable text; review required, nothing written"
+        raise ChunkingError(msg)
     return build_chunk_set(
         document_id,
         chunks,

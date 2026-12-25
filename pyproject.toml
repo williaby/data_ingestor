@@ -58,9 +58,11 @@ dependencies = [
     # service (see conversion/); docling-core below supplies the document model and chunker.
     # Structure-aware chunking (HybridChunker). Releases before 2.99.0 mishandle headings longer than
     # the token budget; 2.104.0 is the first that accepts pillow 13, which fixes most of its advisories.
+    # 2.104.0 cannot read the document schema (1.13.0) that docling-serve 1.43.0 emits; 2.110.0, the
+    # tested version, can.
     # Its [chunking] extra supplies transformers (AutoTokenizer in chunking/hybrid_chunker.py).
     # transformers is deliberately not declared here; uv.lock sets the resolved version.
-    "docling-core[chunking]>=2.104.0,<3",
+    "docling-core[chunking]>=2.110.0,<3",
 ]
 
 [project.urls]
