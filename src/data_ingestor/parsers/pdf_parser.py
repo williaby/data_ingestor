@@ -7,7 +7,7 @@ import unicodedata
 from collections import Counter
 from contextlib import closing
 from functools import lru_cache
-from itertools import chain
+from itertools import chain, pairwise
 from pathlib import Path
 from typing import Any, cast
 
@@ -132,28 +132,54 @@ def _unmatched_lines(blocks: list[list[str]], kept: str) -> list[list[str]]:
     return [[line for n, line in enumerate(block) if (b, n) not in matched] for b, block in enumerate(blocks)]
 
 
-def _kept_letters(found: list[DocumentElement], layer: str) -> str:
-    """The letters of a page's elements, with a table cell counted no more often than the page has it.
+def _merged_cell_copies(page: fitz.Page) -> Counter[str]:
+    """The letters that a page's table markdown holds but the page does not.
 
-    pymupdf4llm writes a merged cell once for every column and row it covers, and the spare copies
+    pymupdf4llm prints a page's tables with PyMuPDF, which fills a cell covered by a merged one with
+    the text left of it or above it, and names a column without a heading "Col" and its number. These
     would stand in for lost text.
-
-    Args:
-        found: The elements made from the page's markdown
-        layer: The letters of the page's text layer
     """
+    letters: Counter[str] = Counter()
+    # The tables pymupdf4llm prints: found the same way, and none with a single row or column
+    for table in page.find_tables(strategy="lines_strict").tables:
+        if table.row_count < 2 or table.col_count < 2:
+            continue
+        rows = table.extract()
+        covered = [(j, i) for j, row in enumerate(rows) for i, text in enumerate(row) if text is None]
+        # Filled as PyMuPDF does it: along each row, then down each column
+        for row in rows:
+            for i in range(1, len(row)):
+                if row[i] is None:
+                    row[i] = row[i - 1]
+        for upper, lower in pairwise(rows):
+            for i, text in enumerate(lower):
+                if text is None:
+                    lower[i] = upper[i]
+        first = 0 if table.header.external else 1  # otherwise the first row is printed from the headings
+        letters.update(_letters(rows[j][i] or "") for j, i in covered if j >= first)
+        letters.update(f"col{i + 1}" for i, name in enumerate(table.header.names) if not name)
+    return letters
+
+
+def _kept_letters(page: fitz.Page, found: list[DocumentElement]) -> str:
+    """The letters of a page's elements, without what its tables print that is not on the page."""
+    cells = Counter(
+        _letters(cell)
+        for element in found
+        if element.element_type == ElementType.TABLE
+        for cell in element.content.split("|")
+    )
+    # A copy is a second cell with the same text, so the tables are searched only if there is one
+    doubled = any(letters and (count > 1 or letters.startswith("col")) for letters, count in cells.items())
+    wanted = cells - _merged_cell_copies(page) if doubled else cells
     parts: list[str] = []
-    cells: Counter[str] = Counter()
     for element in found:
         if element.element_type != ElementType.TABLE:
             parts.append(_letters(element.content))
             continue
-        for cell in element.content.split("|"):
-            letters = _letters(cell)
-            # Line by line: a wrapped cell's lines need not follow each other in the text layer
-            held = min((layer.count(line) for line in map(_letters, cell.split("<br>")) if line), default=0)
-            cells[letters] += 1
-            if cells[letters] <= max(held, 1):
+        for letters in map(_letters, element.content.split("|")):
+            if wanted[letters] > 0:  # the first ones stay, which is where the text was read
+                wanted[letters] -= 1
                 parts.append(letters)
     return "".join(parts)
 
@@ -174,12 +200,12 @@ def _left_out_elements(page: fitz.Page, page_number: int, found: list[DocumentEl
         Elements to add to the page; empty if the markdown holds the letters and words of the text layer
     """
     blocks = _text_layer_lines(page)
-    layer = _letters("".join(chain.from_iterable(blocks)))
-    kept = _kept_letters(found, layer)
+    layer = Counter(_letters("".join(chain.from_iterable(blocks))))
+    kept = _kept_letters(page, found)
     missing = _unmatched_lines(blocks, kept)
     # A line that only moved, as between table cells, is neither short of letters nor has an unknown word
     unknown = any(_letters(word) not in kept for line in chain.from_iterable(missing) for word in line.split())
-    if not (unknown or Counter(layer) - Counter(kept)):
+    if not (unknown or layer - Counter(kept)):
         return []
     return [
         DocumentElement(

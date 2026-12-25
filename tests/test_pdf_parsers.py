@@ -1436,6 +1436,73 @@ class TestPyMuPDF4LLMKeepsTextLayer:
         assert [e.content for e in result.elements[1:]] == [label]
         assert result.metadata["pages_from_text_layer"] == [1]
 
+    @pytest.mark.parametrize(
+        ("merged", "elsewhere", "lost"),
+        [
+            (["12,500"], ["Adjusted gross income 12,500"], "2,500"),  # inside an amount printed twice
+            (["Not", "applicable"], ["Not filed", "State rules applicable"], "Not applicable"),
+            (["Amended return"], [], "Amended return"),  # the same text as the merged cell
+        ],
+        ids=["amount-printed-twice", "wrapped-cell-words-elsewhere", "equal-to-the-cell"],
+    )
+    def test_a_copy_of_a_merged_cell_does_not_stand_in_for_a_left_out_line(
+        self,
+        tmp_path: Path,
+        merged: list[str],
+        elsewhere: list[str],
+        lost: str,
+    ) -> None:
+        """The cell is printed once more for the column it also covers, and that copy is not on the page."""
+        pdf_path = tmp_path / "refund.pdf"
+        columns, rows = [72, 220, 370, 520], [100, 122, 144, 151 + 15 * len(merged)]
+        with fitz.open() as pdf:
+            page = pdf.new_page()
+            for y in rows:
+                page.draw_line((columns[0], y), (columns[-1], y))
+            for i, x in enumerate(columns):
+                page.draw_line((x, rows[0]), (x, rows[2] if i == 2 else rows[3]))  # one cell for both states
+            for r, row in enumerate([["Item", "Federal", "State"], ["Wages", "900", "800"]]):
+                for c, cell in enumerate(row):
+                    page.insert_text((columns[c] + 4, rows[r] + 15), cell)
+            page.insert_text((columns[0] + 4, rows[2] + 15), "Refund")
+            for line, text in enumerate(merged):
+                page.insert_text((columns[1] + 4, rows[2] + 15 + 15 * line), text)
+            for line, text in enumerate(elsewhere):
+                page.insert_text((72, 250 + 30 * line), text)
+            page.insert_text((40, 500), lost, rotate=90)
+            pdf.save(pdf_path)
+
+        result = PyMuPDF4LLMParser().parse(Document(source_path=str(pdf_path), format=DocumentFormat.PDF))
+
+        # By words: a wrapped cell's own lines may be what is added where the lost line was found in the cell
+        added = [" ".join(e.content.split()) for e in result.elements if e.metadata.extra.get("from_text_layer")]
+        assert added == [lost]
+        assert result.metadata["pages_from_text_layer"] == [1]
+
+    def test_an_equal_wrapped_and_unwrapped_cell_are_both_counted(self, tmp_path: Path) -> None:
+        """One text written over two lines in one cell and over one in another is on the page twice."""
+        pdf_path = tmp_path / "totals.pdf"
+        columns, rows = [72, 220, 370], [100, 138, 160]
+        with fitz.open() as pdf:
+            page = pdf.new_page()
+            for y in rows:
+                page.draw_line((columns[0], y), (columns[-1], y))
+            for x in columns:
+                page.draw_line((x, rows[0]), (x, rows[-1]))
+            for offset, words in [(15, ["Total", "Filing"]), (30, ["qualified", "status"])]:
+                for c, word in enumerate(words):
+                    page.insert_text((columns[c] + 4, rows[0] + offset), word)
+            page.insert_text((columns[0] + 4, rows[1] + 15), "Total qualified")
+            page.insert_text((columns[1] + 4, rows[1] + 15), "Single")
+            pdf.save(pdf_path)
+
+        result = PyMuPDF4LLMParser().parse(Document(source_path=str(pdf_path), format=DocumentFormat.PDF))
+
+        assert "|Total<br>qualified|" in result.elements[0].content
+        assert "|Total qualified|" in result.elements[0].content
+        assert len(result.elements) == 1
+        assert result.warnings == []
+
     def test_equal_wrapped_cells_drawn_line_by_line_are_not_counted_as_left_out(self, tmp_path: Path) -> None:
         """Lines drawn across the columns part a wrapped cell in the text layer, though nothing is missing."""
         pdf_path = tmp_path / "wrapped.pdf"

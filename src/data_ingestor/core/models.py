@@ -245,8 +245,8 @@ class Document(BaseModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     metadata: dict[str, Any] = Field(default_factory=dict)
-    # Which metadata keys a parse added: unlike the caller's, another parse replaces them
-    parsed_keys: set[str] = Field(default_factory=set, exclude=True, repr=False)
+    # What the last parse wrote into the metadata. Another parse replaces it, unless the caller changed it
+    parsed_metadata: dict[str, Any] = Field(default_factory=dict, repr=False)
 
     # Processing results
     elements: list[DocumentElement] = Field(default_factory=list)

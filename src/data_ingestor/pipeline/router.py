@@ -251,11 +251,17 @@ class DocumentRouter:
                     document.processing_time = result.processing_time
                     document.elements = result.elements
                     # The caller's metadata wins: a PDF's own info fields are often blank or stale
-                    caller = {k: v for k, v in document.metadata.items() if k not in document.parsed_keys}
-                    document.metadata = {**result.metadata, **caller}
+                    written = document.parsed_metadata
+                    caller = {
+                        key: value
+                        for key, value in document.metadata.items()
+                        if key not in written or written[key] != value
+                    }
+                    parsed = {key: value for key, value in result.metadata.items() if key not in caller}
                     if result.warnings:
-                        document.metadata["parser_warnings"] = list(result.warnings)
-                    document.parsed_keys = set(document.metadata) - set(caller)
+                        parsed["parser_warnings"] = list(result.warnings)
+                    document.parsed_metadata = parsed
+                    document.metadata = {**caller, **parsed}
 
                     return result
 
