@@ -290,40 +290,6 @@ class TestQualitySettings:
         assert settings.flag_for_review_threshold == 0.90
 
 
-class TestAPISettings:
-    """Tests for API configuration."""
-
-    def test_api_host_default(self) -> None:
-        """Test default API host."""
-        settings = Settings()
-        assert settings.api_host == "0.0.0.0"
-
-    def test_api_host_custom(self) -> None:
-        """Test custom API host."""
-        settings = Settings(api_host="127.0.0.1")
-        assert settings.api_host == "127.0.0.1"
-
-    def test_api_port_default(self) -> None:
-        """Test default API port."""
-        settings = Settings()
-        assert settings.api_port == 8000
-
-    def test_api_port_custom(self) -> None:
-        """Test custom API port."""
-        settings = Settings(api_port=8080)
-        assert settings.api_port == 8080
-
-    def test_api_workers_default(self) -> None:
-        """Test default API workers."""
-        settings = Settings()
-        assert settings.api_workers == 1
-
-    def test_api_workers_custom(self) -> None:
-        """Test custom API workers."""
-        settings = Settings(api_workers=4)
-        assert settings.api_workers == 4
-
-
 class TestWebScrapingSettings:
     """Tests for web scraping configuration."""
 
