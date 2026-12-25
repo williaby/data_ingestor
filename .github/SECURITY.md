@@ -68,7 +68,7 @@ When using Data Ingestor, we recommend:
 ### Input Validation
 
 - The format of a file given to `process` is detected from its content and extension
-- The local parsers refuse files over `max_file_size_mb` (500 by default)
+- `process` refuses files over `max_file_size_mb` (500 by default)
 - `chunk` uploads at most 100 MB to docling-serve and downloads at most 100 MB from the document store
 - A document ID must be a UUID, so it cannot name a path outside the output directory
 
@@ -79,14 +79,21 @@ When using Data Ingestor, we recommend:
 
 ### Recommended Security Controls
 
-Set a lower size limit for the local parsers, either with `DATA_INGESTOR_MAX_FILE_SIZE_MB=100` or in code:
+Set a lower size limit for local parsing, either with `DATA_INGESTOR_MAX_FILE_SIZE_MB=100` or in code. In code,
+`DocumentRouter` checks the limit and raises `ParserError` for a file over it. Calling a parser's `parse()` directly
+does not check.
 
 ```python
 from data_ingestor.core.config import Settings
+from data_ingestor.core.models import DocumentFormat
 from data_ingestor.parsers.pdf_parser import PyMuPDFParser
+from data_ingestor.pipeline.router import DocumentRouter
 
 settings = Settings(max_file_size_mb=100)  # refuse files over 100 MB
+router = DocumentRouter(settings)
 parser = PyMuPDFParser(settings.get_parser_config("pymupdf"))
+router.parser_registry.register(parser, [DocumentFormat.PDF])
+document, result = router.process_document(source_path="document.pdf")
 ```
 
 ## Known Security Considerations

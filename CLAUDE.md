@@ -289,7 +289,8 @@ Benchmarking (benchmarking/)
 
 **Large Files**:
 - `PyMuPDFParser` reads a PDF page by page
-- Local parsers refuse files over `max_file_size_mb` (500)
+- `DocumentRouter` refuses a file over a parser's `max_file_size_mb` (500 from settings); a parser's `parse()`
+  called directly does not check
 - **Critical Assumption**: Large files can exhaust memory (#CRITICAL tag in
   [pdf_parser.py](src/data_ingestor/parsers/pdf_parser.py))
 

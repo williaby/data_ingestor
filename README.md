@@ -88,7 +88,7 @@ Environment variables, or a `.env` file. All start with `DATA_INGESTOR_`.
 | `LLC_MANAGER_URL` | unset | Document store base URL |
 | `LLC_MANAGER_API_KEY`, `..._API_KEY_FILE` | unset | Document store key; set one of the two |
 | `LLC_MANAGER_TIMEOUT` | `60` | Seconds per document store request |
-| `MAX_FILE_SIZE_MB` | `500` | Largest file a local parser accepts |
+| `MAX_FILE_SIZE_MB` | `500` | Largest file `process` accepts |
 
 The chunk files hold document text. Restrict who can read the output directory.
 
@@ -129,7 +129,9 @@ from data_ingestor.export import DocumentExporter, OutputFormat
 # Initialize and process
 settings = Settings()
 router = DocumentRouter(settings)
-router.parser_registry.register(PyMuPDFParser(), [DocumentFormat.PDF])
+# get_parser_config applies MAX_FILE_SIZE_MB, which the router checks
+parser = PyMuPDFParser(settings.get_parser_config("pymupdf"))
+router.parser_registry.register(parser, [DocumentFormat.PDF])
 
 document, result = router.process_document(source_path="document.pdf")
 print(f"Extracted {len(document.elements)} elements")
