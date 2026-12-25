@@ -21,6 +21,7 @@ from data_ingestor.export import (
     ConsentAction,
     build_chunk_set,
     build_withdrawn_chunk_set,
+    drop_stale_chunk_text,
     is_tax_return,
     reconcile_consent,
     stored_consent,
@@ -944,3 +945,27 @@ def test_a_failed_withdrawal_write_is_raised_and_leaves_the_stored_set(
     with pytest.raises(OSError, match="disk full"):
         withdraw_stored_chunk_set(DOC_ID, tmp_path)
     assert (tmp_path / f"{DOC_ID}.json").read_bytes() == before
+
+
+# --- out-of-date text of a document that can no longer be chunked ------------------------
+
+
+def test_drop_stale_chunk_text_leaves_a_missing_or_text_free_set_alone(tmp_path: Path) -> None:
+    assert drop_stale_chunk_text(DOC_ID, DOC_META, tmp_path) is False
+    assert list(tmp_path.iterdir()) == []
+    write_chunk_set(build_withdrawn_chunk_set(DOC_ID, DOC_META), tmp_path)
+    before = (tmp_path / f"{DOC_ID}.json").read_bytes()
+
+    assert drop_stale_chunk_text(DOC_ID, {**DOC_META, "sha256": "b" * 64}, tmp_path) is False
+
+    assert (tmp_path / f"{DOC_ID}.json").read_bytes() == before
+
+
+def test_drop_stale_chunk_text_replaces_a_set_that_is_not_json(tmp_path: Path) -> None:
+    (tmp_path / f"{DOC_ID}.json").write_text('{"chunks": [{"text": "old', encoding="utf-8")
+
+    assert drop_stale_chunk_text(DOC_ID, DOC_META, tmp_path) is True
+
+    stored = json.loads((tmp_path / f"{DOC_ID}.json").read_text(encoding="utf-8"))
+    assert stored["chunks"] == []
+    assert stored["sha256"] == DOC_META["sha256"]

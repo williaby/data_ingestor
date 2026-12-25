@@ -11,9 +11,10 @@ from pathlib import Path
 from typing import Any
 
 from data_ingestor.core.config import Settings
-from data_ingestor.core.exceptions import DataIngestorError, DocumentNotFoundError
+from data_ingestor.core.exceptions import DataIngestorError, DocumentNotFoundError, UnsupportedDocumentError
 from data_ingestor.export import (
     ConsentAction,
+    drop_stale_chunk_text,
     is_tax_return,
     reconcile_consent,
     stored_tax_return_ids,
@@ -47,6 +48,7 @@ class SyncReport:
     skipped: list[str] = field(default_factory=list)
     unchanged: list[str] = field(default_factory=list)
     failed: list[tuple[str, str]] = field(default_factory=list)
+    unsupported: list[tuple[str, str]] = field(default_factory=list)  # can never be chunked as they are
     newest_updated_at: datetime | None = None
     updated_since: datetime | None = None  # the caller's own mark
     failed_updated_at: list[datetime | None] = field(default_factory=list)  # None when unknown
@@ -98,6 +100,11 @@ def sync_documents(
 
     Consent is checked again against the document's current record just before conversion and
     just before the chunk set is written, so consent withdrawn in between never reaches disk.
+
+    A document that can never be chunked as it stands is listed in ``unsupported``, not
+    ``failed``: retrying it would not help, so it neither fails the run nor holds back the next
+    mark. A stored chunk set of it is kept only when it came from the same file and carries the
+    same entity and confidentiality flag (``drop_stale_chunk_text``).
 
     A tax return that was deleted in the document store no longer appears in any listing and
     answers 404. In the first pass, every stored chunk set that is a tax return by its own fields
@@ -257,7 +264,7 @@ class _Sync:
         if converted is None:
             self._vanished(None, listed)
             return
-        chunk_set, fields = converted
+        outcome, fields = converted
 
         # #CRITICAL: Security: consent can be withdrawn, or the document deleted, while the file
         # converts, so the record is read again before anything is written
@@ -271,11 +278,28 @@ class _Sync:
         if latest.updated_at != current.updated_at or latest.document_fields(sha256) != fields:
             msg = "the record changed while the file was converted; it will be retried next run"
             raise DataIngestorError(msg)
-        write_chunk_set(chunk_set, self._output_dir, file_mode=self._file_mode)
+        if isinstance(outcome, UnsupportedDocumentError):
+            self._set_aside(document_id, fields, outcome)
+            return
+        write_chunk_set(outcome, self._output_dir, file_mode=self._file_mode)
         self._report.chunked.append(document_id)
 
-    def _convert(self, current: DocumentRecord) -> tuple[dict[str, Any], dict[str, Any]] | None:
-        """Download and chunk one document; None when its file is gone because it was deleted."""
+    def _set_aside(self, document_id: str, fields: dict[str, Any], why: UnsupportedDocumentError) -> None:
+        """Report a document that can never be chunked, removing any out-of-date stored text."""
+        dropped = drop_stale_chunk_text(document_id, fields, self._output_dir, file_mode=self._file_mode)
+        note = "; its stored text was out of date and was removed" if dropped else ""
+        logger.info("Unsupported %s", document_id)
+        self._report.unsupported.append((document_id, f"{why}{note}"))
+
+    def _convert(
+        self,
+        current: DocumentRecord,
+    ) -> tuple[dict[str, Any] | UnsupportedDocumentError, dict[str, Any]] | None:
+        """Download and chunk one document; None when its file is gone because it was deleted.
+
+        The first item is the chunk set, or the reason the document can never have one. That
+        reason is returned, not raised, so the same checks run before anything on disk changes.
+        """
         with tempfile.TemporaryDirectory(prefix="chunk-") as scratch:
             try:
                 downloaded = self._client.download_file(current.id, Path(scratch))
@@ -287,13 +311,17 @@ class _Sync:
                 msg = "the file changed after its record was read; it will be retried next run"
                 raise DataIngestorError(msg)
             fields = current.document_fields(downloaded.sha256)
-            chunk_set = build_document_chunk_set(
-                self._settings,
-                downloaded.path,
-                document_id=str(current.id),
-                document_fields=fields,
-            )
-        return chunk_set, fields
+            outcome: dict[str, Any] | UnsupportedDocumentError
+            try:
+                outcome = build_document_chunk_set(
+                    self._settings,
+                    downloaded.path,
+                    document_id=str(current.id),
+                    document_fields=fields,
+                )
+            except UnsupportedDocumentError as exc:
+                outcome = exc
+        return outcome, fields
 
 
 def failure_reason(exc: Exception) -> str:

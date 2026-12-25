@@ -334,7 +334,8 @@ def chunk(
     downloads each file, and chunks it. Every run also checks consent on every
     tax return, whatever ``--updated-since`` says, and rewrites a withdrawn
     document's chunk set without text. It exits 1 if any document failed, and
-    prints the value to pass as --updated-since next time.
+    prints the value to pass as --updated-since next time. A document that can
+    never be chunked is listed as unsupported, which is not a failure.
 
     Example:
         data-ingestor chunk sample.pdf --document-id 0b1c2d3e-4f50-4a61-8b72-93a4b5c6d7e8
@@ -446,12 +447,15 @@ def _chunk_from_llc_manager(
         console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}")
         sys.exit(1)
 
+    for document_id, reason in report.unsupported:
+        console.print(f"[bold yellow]Unsupported[/bold yellow] {document_id}: {escape(reason)}", soft_wrap=True)
     for document_id, reason in report.failed:
         console.print(f"[bold red]Failed[/bold red] {document_id}: {escape(reason)}", soft_wrap=True)
     newest = report.newest_updated_at.isoformat() if report.newest_updated_at else "none"
     console.print(
         f"Chunked {len(report.chunked)}, withdrawn {len(report.withdrawn)}, "
-        f"skipped {len(report.skipped)}, unchanged {len(report.unchanged)}, failed {len(report.failed)}",
+        f"skipped {len(report.skipped)}, unchanged {len(report.unchanged)}, "
+        f"unsupported {len(report.unsupported)}, failed {len(report.failed)}",
         soft_wrap=True,
     )
     console.print(f"Newest updated_at listed: {newest}", soft_wrap=True)

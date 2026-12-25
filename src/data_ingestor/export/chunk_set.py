@@ -48,6 +48,9 @@ CARRIED_FIELDS = (
     "sha256",
 )
 
+# The carried fields that say which file a stored set's text came from and who may read it.
+_TEXT_OWNER_FIELDS = ("sha256", "entity_id", "is_confidential")
+
 # Mode of a written chunk-set file. #ASSUME: the consuming application reads the directory as a
 # different user (for example from another container), so the file is world-readable and access is
 # controlled by the permissions on the directory. #VERIFY: confirm the reader's uid and, where the
@@ -535,6 +538,60 @@ def withdraw_stored_chunk_set(
         write_chunk_set(withdrawn, output_dir, file_mode=file_mode)
         logger.info("Replaced chunk set of a deleted document: %s", document_id)
     return ConsentAction.WITHDRAWN
+
+
+def drop_stale_chunk_text(
+    document_id: str,
+    document_fields: Mapping[str, Any],
+    output_dir: Path,
+    *,
+    file_mode: int = DEFAULT_FILE_MODE,
+) -> bool:
+    """Remove stored text that is out of date for a document that can no longer be chunked.
+
+    No new set will replace an older one for such a document. A stored set made from the same
+    file, for the same entity and with the same confidentiality flag still describes it and is
+    kept, so a converter change or fault cannot erase good text. Otherwise the text is from an
+    older file or carries the wrong access fields, and the set is replaced by one with the
+    current fields and no chunks. A stored set that is not valid JSON is replaced too.
+
+    The caller must have checked consent: a tax return's ``consent_on_file`` is written as given.
+
+    # #CRITICAL: Security: text must not stay readable under an entity or confidentiality flag the
+    # document no longer has, or stand for a file that has been replaced
+    # #VERIFY: tests/unit/test_chunk_from_llc_manager.py::test_an_unsupported_document_does_not_keep_out_of_date_text
+
+    Args:
+        document_id: Document UUID
+        document_fields: Current document-level values, with the hash of the file as it is now
+        output_dir: Chunk-set directory
+        file_mode: Permission bits of the replacement file; see ``DEFAULT_FILE_MODE``
+
+    Returns:
+        True when a stored set was replaced
+
+    Raises:
+        ChunkingError: If the document ID is not a UUID
+        OSError: If the stored set cannot be read or the write fails; it is then unchanged
+    """
+    document_id = _require_uuid(document_id, "document_id")
+    path = _chunk_set_path(output_dir, document_id)
+    if not path.exists():
+        return False
+    try:
+        stored: object = _read_json(path)
+    except (ValueError, RecursionError):
+        stored = None
+    if isinstance(stored, dict) and (
+        stored.get("chunks") == [] or all(stored.get(key) == document_fields.get(key) for key in _TEXT_OWNER_FIELDS)
+    ):
+        return False
+    values = _document_values(document_fields, strict=False)
+    trace_id = _resolve_trace_id(document_id, None)
+    empty = _set_header(document_id, trace_id, DEFAULT_CHUNK_STRATEGY, values, [])
+    write_chunk_set(empty, output_dir, file_mode=file_mode)
+    logger.info("Removed out-of-date chunk text: %s", document_id)
+    return True
 
 
 def _fsync_directory(directory: Path) -> None:

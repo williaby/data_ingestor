@@ -4,6 +4,7 @@ The document store is an in-process fake (see tests/documents_api_fake.py) and d
 the tokenizer are faked as in test_chunk_set.py. All documents and IDs are synthetic.
 """
 
+import hashlib
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -16,7 +17,7 @@ from click.testing import CliRunner, Result
 
 from data_ingestor.cli.main import cli
 from data_ingestor.conversion import ConversionResult
-from data_ingestor.core.exceptions import ConversionError
+from data_ingestor.core.exceptions import ConversionError, UnsupportedDocumentError
 from data_ingestor.export import chunk_set as chunk_set_module
 from data_ingestor.export import stored_consent
 from data_ingestor.pipeline.documents_sync import SyncReport
@@ -501,6 +502,140 @@ def test_a_file_error_is_reported_without_the_file_name(
     assert f"{doc['id']}: file operation failed (FileNotFoundError: No such file or directory)" in result.output
     assert PRIVATE_TEXT not in result.output
     assert PRIVATE_TEXT not in caplog.text
+
+
+# --- documents that can never be chunked -----------------------------------------------
+
+NO_PAGES = "the document has no pages"
+
+
+def test_an_unsupported_document_is_listed_apart_and_does_not_fail_the_run_or_hold_the_mark(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    pageless = make_document(updated_at=T0, mime_type="text/plain")
+    good = make_document(updated_at=T0 + timedelta(hours=3))
+    use_api(monkeypatch, FakeDocumentsApi([pageless, good]))
+    pipeline.errors[pageless["id"]] = UnsupportedDocumentError(NO_PAGES)
+    out = tmp_path / "out"
+
+    result = run(out)
+
+    assert result.exit_code == 0, result.output
+    assert written(out) == {good["id"]}
+    assert f"Unsupported {pageless['id']}: {NO_PAGES}" in result.output
+    assert "unsupported 1, failed 0" in result.output
+    assert next_mark(result) == "2026-03-01T14:55:00+00:00"
+
+
+def chunked_then_unsupported(
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    out: Path,
+    **changes: Any,
+) -> tuple[FakeDocumentsApi, dict[str, Any], Result]:
+    """Chunk a document, change it, and run again with the converter finding no pages."""
+    doc = make_document(updated_at=T0, is_confidential=False)
+    api = FakeDocumentsApi([doc])
+    use_api(monkeypatch, api)
+    assert run(out).exit_code == 0
+    assert load(out, doc["id"])["chunks"]
+    doc.update(changes)
+    pipeline.errors[doc["id"]] = UnsupportedDocumentError(NO_PAGES)
+    return api, doc, run(out)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"_content": b"a new upload", "sha256": hashlib.sha256(b"a new upload").hexdigest()},
+        {"is_confidential": True},
+        {"entity_id": "22222222-2222-4222-8222-222222222222"},
+    ],
+    ids=["new-file", "now-confidential", "moved-entity"],
+)
+def test_an_unsupported_document_does_not_keep_out_of_date_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+    changes: dict[str, Any],
+) -> None:
+    out = tmp_path / "out"
+
+    _api, doc, result = chunked_then_unsupported(monkeypatch, pipeline, out, **changes)
+
+    assert result.exit_code == 0, result.output
+    data = load(out, doc["id"])
+    assert data["chunks"] == []
+    assert data["total_chunks"] == 0
+    assert data["sha256"] == doc["sha256"]
+    assert data["entity_id"] == doc["entity_id"]
+    assert data["is_confidential"] is doc["is_confidential"]
+    assert "stored text was out of date and was removed" in result.output
+
+
+def test_an_unsupported_document_keeps_the_text_made_from_the_same_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    # a converter change or fault that loses page numbers must not erase text that is still right
+    out = tmp_path / "out"
+
+    _api, doc, result = chunked_then_unsupported(monkeypatch, pipeline, out, title="Renamed Synthetic Agreement")
+
+    assert result.exit_code == 0, result.output
+    assert load(out, doc["id"])["chunks"]
+    assert "was removed" not in result.output
+
+
+def test_an_unsupported_tax_return_keeps_its_consent_and_is_not_converted_again(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    doc = make_tax_return(consent_on_file=True, updated_at=T0)
+    api = FakeDocumentsApi([doc])
+    use_api(monkeypatch, api)
+    out = tmp_path / "out"
+    write_consented_set(out, doc)
+    doc.update(_content=b"a new upload", sha256=hashlib.sha256(b"a new upload").hexdigest())
+    pipeline.errors[doc["id"]] = UnsupportedDocumentError(NO_PAGES)
+
+    assert run(out).exit_code == 0
+    assert load(out, doc["id"])["chunks"] == []
+    assert stored_consent(out, doc["id"]) is True
+    pipeline.converted.clear()
+    assert run(out, "--updated-since", "2026-04-01").exit_code == 0
+
+    assert pipeline.converted == []
+
+
+def test_consent_withdrawn_while_an_unsupported_tax_return_converts_is_applied(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    doc = make_tax_return(consent_on_file=True, updated_at=T0)
+    api = FakeDocumentsApi([doc])
+    use_api(monkeypatch, api)
+    out = tmp_path / "out"
+    write_consented_set(out, doc)
+    pipeline.on_convert = lambda _path: api.set_consent(doc["id"], False)
+    pipeline.errors[doc["id"]] = UnsupportedDocumentError(NO_PAGES)
+
+    result = run(out)
+
+    assert result.exit_code == 0, result.output
+    assert "withdrawn 1" in result.output
+    assert load(out, doc["id"])["chunks"] == []
+    assert load(out, doc["id"])["consent_on_file"] is False
 
 
 # --- consent: every Tax Returns document, every run --------------------------------------

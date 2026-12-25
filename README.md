@@ -73,6 +73,7 @@ uv run data-ingestor chunk sample.pdf --document-id <uuid> --entity-id <uuid> --
 # from DATA_INGESTOR_LLC_MANAGER_API_KEY or DATA_INGESTOR_LLC_MANAGER_API_KEY_FILE). Every run also
 # checks consent on every tax return, whatever --updated-since says, and rewrites a withdrawn or
 # deleted tax return's chunk set without text. Exit status 1 means at least one document failed.
+# A document that can never be chunked (no pages to cite) is listed as unsupported, not failed.
 # Each run ends with "Next --updated-since: <value>", the value to pass next time, after a failed run
 # too: it does not pass a failed document. The service stamps updated_at when a transaction starts, so
 # a row can commit after a later one was listed: the value is 5 minutes before the newest updated_at
