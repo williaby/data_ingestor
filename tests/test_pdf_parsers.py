@@ -1787,3 +1787,39 @@ class TestPyMuPDF4LLMKeepsTextLayer:
         text = "\n".join(e.content for e in result.elements)
         for cell in (cell for row in rows for cell in row):
             assert cell in text
+
+
+def _with_a_damaged_image_entry(path: Path) -> None:
+    """A readable page whose resources hold an image entry that is no dictionary and has a non-UTF-8 name."""
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((72, 72), "Made-up text that is perfectly readable.")
+        kind, value = pdf.xref_get_key(page.xref, "Resources")
+        target = (int(value.split()[0]), "XObject") if kind == "xref" else (page.xref, "Resources/XObject")
+        pdf.xref_set_key(*target, "<</QQ 0>>")
+        data = pdf.tobytes()
+    assert b"/QQ 0" in data
+    path.write_bytes(data.replace(b"/QQ 0", b"/\xe9Q 0"))
+
+
+@pytest.mark.parametrize("failure", [None, RecursionError], ids=["a damaged entry", "forms nested too deeply"])
+def test_images_that_cannot_be_listed_do_not_lose_the_text(
+    failure: type[Exception] | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The images are only counted, so a page that cannot count them still has its text."""
+    path = tmp_path / "odd-name.pdf"
+    _with_a_damaged_image_entry(path)
+    if failure:
+
+        def listing(*args: object, **kwargs: object) -> list[object]:
+            raise failure
+
+        monkeypatch.setattr(fitz.Page, "get_images", listing)
+
+    result = PyMuPDFParser().parse(Document(format=DocumentFormat.PDF, source_path=str(path)))
+
+    assert result.success, result.error_message
+    assert [element.content for element in result.elements] == ["Made-up text that is perfectly readable."]
+    assert "Page 1: its images could not be listed" in result.warnings
