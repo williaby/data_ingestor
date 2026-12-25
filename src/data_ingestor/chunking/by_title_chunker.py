@@ -5,12 +5,21 @@ Based on Unstructured.io's by_title chunking strategy.
 
 import logging
 from enum import Enum
+from typing import Any
 
 import tiktoken
 
+from data_ingestor.chunking.packing import Packer, resolve_overlap
 from data_ingestor.core.models import Chunk, Document, DocumentElement, ElementType
 
 logger = logging.getLogger(__name__)
+
+_TITLE_TYPES = frozenset({ElementType.TITLE, ElementType.HEADING})
+
+
+def _from_text_layer(element: DocumentElement) -> bool:
+    """Whether a parser added the element at the end of its page, outside the order of the page."""
+    return bool(element.metadata.extra.get("from_text_layer"))
 
 
 class ChunkingStrategy(str, Enum):
@@ -33,7 +42,7 @@ class ByTitleChunker:
     def __init__(
         self,
         chunk_size: int = 1000,
-        chunk_overlap: int = 200,
+        chunk_overlap: int | None = None,
         model_name: str = "cl100k_base",
         preserve_tables: bool = True,
         combine_text_under_n_chars: int | None = None,
@@ -42,15 +51,19 @@ class ByTitleChunker:
         """Initialize by_title chunker.
 
         Args:
-            chunk_size: Maximum tokens per chunk (soft limit)
-            chunk_overlap: Number of overlapping tokens between chunks within same section
+            chunk_size: Maximum tokens per chunk
+            chunk_overlap: Tokens repeated between chunks within same section; None for 200,
+                or a fifth of a smaller chunk_size
             model_name: Tiktoken encoding model name
-            preserve_tables: Whether to keep tables intact
+            preserve_tables: Whether to keep tables apart from the text around them
             combine_text_under_n_chars: Combine sections smaller than this character count
             respect_page_boundaries: If True, never chunk across page boundaries
+
+        Raises:
+            ValueError: If chunk_size is not positive, or chunk_overlap is negative or not below chunk_size
         """
         self.chunk_size = chunk_size
-        self.chunk_overlap = chunk_overlap
+        self.chunk_overlap = resolve_overlap(chunk_size, chunk_overlap)
         self.preserve_tables = preserve_tables
         self.combine_text_under_n_chars = combine_text_under_n_chars
         self.respect_page_boundaries = respect_page_boundaries
@@ -88,24 +101,7 @@ class ByTitleChunker:
 
         # Chunk each section independently
         for section_elements in sections:
-            # Handle tables separately if configured
-            if self.preserve_tables:
-                tables = [e for e in section_elements if e.element_type == ElementType.TABLE]
-                non_tables = [e for e in section_elements if e.element_type != ElementType.TABLE]
-
-                # Chunk non-table elements
-                if non_tables:
-                    section_chunks = self._chunk_section(non_tables, document)
-                    chunks.extend(section_chunks)
-
-                # Add tables as standalone chunks
-                for table in tables:
-                    chunk = self._create_table_chunk(table, document)
-                    chunks.append(chunk)
-            else:
-                # Chunk all elements in section together
-                section_chunks = self._chunk_section(section_elements, document)
-                chunks.extend(section_chunks)
+            chunks.extend(self._chunk_section(section_elements, document))
 
         # Add metadata to all chunks
         for i, chunk in enumerate(chunks):
@@ -138,14 +134,9 @@ class ByTitleChunker:
         sections: list[list[DocumentElement]] = []
         current_section: list[DocumentElement] = []
 
-        title_types = {
-            ElementType.TITLE,
-            ElementType.HEADING,
-        }
-
         for element in elements:
             # Title element starts a new section
-            if element.element_type in title_types:
+            if element.element_type in _TITLE_TYPES:
                 # Close previous section if it has content
                 if current_section:
                     sections.append(current_section)
@@ -207,7 +198,7 @@ class ByTitleChunker:
         section_elements: list[DocumentElement],
         document: Document,
     ) -> list[Chunk]:
-        """Chunk elements within a single section.
+        """Chunk elements within a single section, in document order.
 
         Args:
             section_elements: Elements in this section
@@ -216,133 +207,50 @@ class ByTitleChunker:
         Returns:
             List of chunks for this section
         """
+        packer = Packer(self.encoding, self.chunk_size, self.chunk_overlap)
         chunks: list[Chunk] = []
-        current_content: list[str] = []
-        current_elements: list[DocumentElement] = []
-        current_tokens = 0
+        run: list[DocumentElement] = []
+        page: int | None = None  # last known page of the run
 
         for element in section_elements:
-            element_text = element.content
-            element_tokens = len(self.encoding.encode(element_text))
-
-            # Check page boundary if configured
-            if self.respect_page_boundaries and current_elements:
-                current_page = element.metadata.page_number
-                previous_page = current_elements[-1].metadata.page_number
-
-                if current_page and previous_page and current_page != previous_page:
-                    # Page boundary - close current chunk
-                    if current_content:
-                        chunk = self._create_chunk(current_content, current_elements, document)
-                        chunks.append(chunk)
-                        current_content = []
-                        current_elements = []
-                        current_tokens = 0
-
-            # Check if element exceeds chunk size
-            if element_tokens > self.chunk_size:
-                # Flush current chunk first
-                if current_content:
-                    chunk = self._create_chunk(current_content, current_elements, document)
-                    chunks.append(chunk)
-                    current_content = []
-                    current_elements = []
-                    current_tokens = 0
-
-                # Add large element as standalone chunk
-                chunk = self._create_chunk([element_text], [element], document)
-                chunk.metadata["oversized_element"] = True
-                chunks.append(chunk)
+            # Text added from the text layer has chunks of its own: it does not belong to the text around it
+            if run and _from_text_layer(element) != _from_text_layer(run[-1]):
+                chunks.extend(packer.chunk_elements(run))
+                run = []
+            if self.preserve_tables and element.element_type == ElementType.TABLE:
+                chunks.extend(packer.chunk_elements(run))
+                chunks.extend(packer.table_chunks(element))
+                run, page = [], None
                 continue
 
-            # Check if adding element would exceed chunk size
-            if current_tokens + element_tokens > self.chunk_size and current_content:
-                # Close current chunk
-                chunk = self._create_chunk(current_content, current_elements, document)
-                chunks.append(chunk)
+            current_page = element.metadata.page_number
+            if self.respect_page_boundaries and current_page and page and current_page != page:
+                chunks.extend(packer.chunk_elements(run))
+                run = []
+            page = current_page or page
+            run.append(element)
+        chunks.extend(packer.chunk_elements(run))
 
-                # Start new chunk (overlap not applied across section chunks)
-                current_content = []
-                current_elements = []
-                current_tokens = 0
+        # A chunk is under the heading over its first new text: a heading repeated as overlap says nothing
+        # about it. A table or the text after it is still under the last one.
+        title: str | None = None
+        title_over: dict[int, str | None] = {}
+        for element in section_elements:
+            if element.element_type in _TITLE_TYPES:
+                title = element.content
+            title_over[id(element)] = None if _from_text_layer(element) else title
 
-            # Add element to current chunk
-            current_content.append(element_text)
-            current_elements.append(element)
-            current_tokens += element_tokens
-
-        # Create final chunk if content remains
-        if current_content:
-            chunk = self._create_chunk(current_content, current_elements, document)
-            chunks.append(chunk)
+        seen: set[int] = set()
+        for chunk in chunks:
+            new = [e for e in chunk.elements if id(e) not in seen] or chunk.elements  # empty within a split element
+            seen.update(map(id, new))
+            titles = (e.content for e in new if e.element_type in _TITLE_TYPES)
+            metadata: dict[str, Any] = {
+                "document_id": document.document_id,
+                "section_title": title_over[id(new[0])] or next(titles, None),
+            }
+            if chunk.metadata.get("split_from_large_element"):
+                metadata["oversized_element"] = True
+            chunk.metadata.update(metadata)
 
         return chunks
-
-    def _create_chunk(
-        self,
-        content_parts: list[str],
-        elements: list[DocumentElement],
-        document: Document,
-    ) -> Chunk:
-        """Create a chunk from content parts and elements.
-
-        Args:
-            content_parts: List of text content
-            elements: List of document elements
-            document: Source document
-
-        Returns:
-            Chunk instance
-        """
-        content = "\n\n".join(content_parts)
-        token_count = len(self.encoding.encode(content))
-
-        # Determine page range
-        page_numbers = [e.metadata.page_number for e in elements if e.metadata.page_number is not None]
-        start_page = min(page_numbers) if page_numbers else None
-        end_page = max(page_numbers) if page_numbers else None
-
-        # Determine section title
-        section_title = None
-        for element in elements:
-            if element.element_type in (ElementType.TITLE, ElementType.HEADING):
-                section_title = element.content
-                break
-
-        return Chunk(
-            content=content,
-            elements=elements,
-            token_count=token_count,
-            start_page=start_page,
-            end_page=end_page,
-            metadata={
-                "document_id": document.document_id,
-                "section_title": section_title,
-            },
-        )
-
-    def _create_table_chunk(self, table: DocumentElement, document: Document) -> Chunk:
-        """Create a standalone chunk for a table element.
-
-        Args:
-            table: Table element
-            document: Source document
-
-        Returns:
-            Chunk instance
-        """
-        content = table.content
-        token_count = len(self.encoding.encode(content))
-
-        return Chunk(
-            content=content,
-            elements=[table],
-            token_count=token_count,
-            start_page=table.metadata.page_number,
-            end_page=table.metadata.page_number,
-            metadata={
-                "document_id": document.document_id,
-                "type": "table",
-                "page_number": table.metadata.page_number,
-            },
-        )

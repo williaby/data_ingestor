@@ -461,6 +461,74 @@ class TestProcessCommand:
         assert cmd_result.exit_code == 0
 
 
+class TestProcessSmallChunkSize:
+    """A small --chunk-size works on its own: the default overlap shrinks with it."""
+
+    @pytest.mark.parametrize("strategy", ["basic", "by_title"])
+    @patch("data_ingestor.cli.main.DocumentRouter")
+    def test_chunk_size_below_the_default_overlap_is_accepted(
+        self,
+        mock_router,
+        strategy: str,
+        runner: CliRunner,
+        mock_document: Document,
+        temp_test_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("SKIP_MARKER_PARSER", "1")
+        mock_router.return_value.process_document.return_value = (
+            mock_document,
+            ParserResult(success=True, elements=mock_document.elements, parser_name="Test", processing_time=1.0),
+        )
+
+        cmd_result = runner.invoke(
+            cli,
+            ["process", str(temp_test_file), "--chunk-size", "100", "--chunking-strategy", strategy],
+        )
+
+        assert cmd_result.exit_code == 0, cmd_result.output
+        assert "Created" in cmd_result.output
+
+
+class TestProcessExportPaths:
+    """``process --format both`` reports the files it wrote and can include chunks."""
+
+    @patch("data_ingestor.cli.main.DocumentRouter")
+    def test_both_prints_written_paths_and_includes_chunks(
+        self,
+        mock_router,
+        runner: CliRunner,
+        mock_document: Document,
+        temp_test_file: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("SKIP_MARKER_PARSER", "1")
+        mock_router.return_value.process_document.return_value = (
+            mock_document,
+            ParserResult(success=True, elements=mock_document.elements, parser_name="Test", processing_time=1.0),
+        )
+
+        cmd_result = runner.invoke(
+            cli,
+            [
+                "process",
+                str(temp_test_file),
+                "--output",
+                str(tmp_path / "w2.2023"),
+                "--format",
+                "both",
+                "--include-chunks",
+            ],
+        )
+
+        assert cmd_result.exit_code == 0
+        printed = cmd_result.output.replace("\n", "")  # the console wraps long paths
+        assert f"JSON output saved to {tmp_path / 'w2.2023.json'}" in printed
+        assert f"Markdown output saved to {tmp_path / 'w2.2023.md'}" in printed
+        assert "## Document Chunks" in (tmp_path / "w2.2023.md").read_text(encoding="utf-8")
+
+
 class TestHealthCommand:
     """Tests for health command."""
 

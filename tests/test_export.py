@@ -8,6 +8,7 @@ import pytest
 import yaml
 
 from data_ingestor.core.models import (
+    Chunk,
     Document,
     DocumentElement,
     DocumentFormat,
@@ -293,6 +294,49 @@ class TestExportToFile:
         md_path = base_path.with_suffix(".md")
         assert json_path.exists()
         assert md_path.exists()
+
+
+class TestDualExportNames:
+    """The "both" format writes exactly the two files its caller expects."""
+
+    @staticmethod
+    def _files(directory: Path) -> list[str]:
+        return sorted(path.name for path in directory.iterdir())
+
+    def test_dotted_names_do_not_overwrite_each_other(self, sample_document: Document, tmp_path: Path) -> None:
+        exporter = DocumentExporter()
+
+        for name in ("w2.2023", "w2.2024"):
+            exporter.export(sample_document, OutputFormat.BOTH, tmp_path / name)
+
+        assert self._files(tmp_path) == ["w2.2023.json", "w2.2023.md", "w2.2024.json", "w2.2024.md"]
+
+    @pytest.mark.parametrize("name", ["report", "report.json", "report.md", "report.MD"])
+    def test_own_suffix_is_not_doubled(self, sample_document: Document, tmp_path: Path, name: str) -> None:
+        DocumentExporter().export(sample_document, OutputFormat.BOTH, tmp_path / name)
+
+        assert self._files(tmp_path) == ["report.json", "report.md"]
+
+    def test_both_paths_names_the_files_written(self, sample_document: Document, tmp_path: Path) -> None:
+        exporter = DocumentExporter()
+
+        exporter.export(sample_document, OutputFormat.BOTH, tmp_path / "tax.v2")
+
+        assert all(path.exists() for path in exporter.both_paths(tmp_path / "tax.v2"))
+
+    @pytest.mark.parametrize("output_format", [OutputFormat.BOTH, OutputFormat.MARKDOWN])
+    def test_include_chunks_reaches_the_markdown_file(
+        self,
+        sample_document: Document,
+        tmp_path: Path,
+        output_format: OutputFormat,
+    ) -> None:
+        sample_document.chunks = [Chunk(content="A chunk of text.", token_count=5)]
+        output = tmp_path / "doc.md"
+
+        DocumentExporter().export(sample_document, output_format, output, include_chunks=True)
+
+        assert "## Document Chunks" in output.read_text(encoding="utf-8")
 
 
 class TestMarkdownEnhancements:

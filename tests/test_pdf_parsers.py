@@ -1216,8 +1216,8 @@ class TestPyMuPDF4LLMPagesAndTables:
         # TokenChunker keeps a table chunk's page in its metadata, not in start_page
         assert all(chunk.start_page or chunk.metadata.get("page_number") for chunk in chunks)
 
-    def test_table_is_one_element_and_one_chunk(self, tmp_path: Path) -> None:
-        """Rows stay with their header, even when the table is larger than the chunk size."""
+    def test_table_is_one_element_and_every_row_keeps_its_header(self, tmp_path: Path) -> None:
+        """A table is one element; larger than the chunk size, it is split between rows under its header."""
         pdf_path = tmp_path / "report.pdf"
         _write_report_pdf(pdf_path)
         document = Document(source_path=str(pdf_path), format=DocumentFormat.PDF)
@@ -1229,10 +1229,13 @@ class TestPyMuPDF4LLMPagesAndTables:
         lines = tables[0].content.split("\n")
         assert lines[0] == "|Box|Description|Amount|"
         assert lines[-1] == "|7|Made-up item 7|700.00|"
+
         chunks = TokenChunker(chunk_size=40, chunk_overlap=0).chunk_document(document)
-        with_header = [c for c in chunks if "|Box|" in c.content]
-        assert len(with_header) == 1
-        assert "|7|Made-up item 7|700.00|" in with_header[0].content
+        holders = [[c for c in chunks if row in c.content] for row in lines[2:]]
+        assert [len(found) for found in holders] == [1] * len(holders)
+        assert all(lines[0] in found[0].content for found in holders)
+        assert len({found[0].chunk_id for found in holders}) > 1
+        assert all(chunk.token_count <= 40 for chunk in chunks)
 
 
 class TestMarkdownToElements:

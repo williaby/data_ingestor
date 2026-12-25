@@ -35,13 +35,15 @@ class DocumentExporter:
         document: Document,
         format: OutputFormat,
         output_path: str | Path | None = None,
+        include_chunks: bool = False,
     ) -> dict[str, Any] | str | tuple[dict[str, Any], str]:
         """Export document in specified format.
 
         Args:
             document: Document to export
             format: Output format
-            output_path: Optional output file path (for BOTH format, will create .json and .md)
+            output_path: Optional output file path (for BOTH, the files named by ``both_paths``)
+            include_chunks: Whether the Markdown output lists the chunks
 
         Returns:
             Exported data in requested format
@@ -56,19 +58,19 @@ class DocumentExporter:
             return json_result
 
         if format == OutputFormat.MARKDOWN:
-            md_result = self.to_markdown(document)
+            md_result = self.to_markdown(document, include_chunks=include_chunks)
             if output_path:
                 self._write_markdown(md_result, Path(output_path))
             return md_result
 
         if format == OutputFormat.BOTH:
             json_data = self.to_json(document)
-            markdown_data = self.to_markdown(document)
+            markdown_data = self.to_markdown(document, include_chunks=include_chunks)
 
             if output_path:
-                base_path = Path(output_path).with_suffix("")
-                self._write_json(json_data, base_path.with_suffix(".json"))
-                self._write_markdown(markdown_data, base_path.with_suffix(".md"))
+                json_path, markdown_path = self.both_paths(output_path)
+                self._write_json(json_data, json_path)
+                self._write_markdown(markdown_data, markdown_path)
 
             return json_data, markdown_data
 
@@ -80,6 +82,22 @@ class DocumentExporter:
 
         msg = f"Unsupported format: {format}"
         raise ValueError(msg)
+
+    @staticmethod
+    def both_paths(output_path: str | Path) -> tuple[Path, Path]:
+        """Return the JSON and Markdown files that the BOTH format writes for ``output_path``.
+
+        Args:
+            output_path: Output name, with or without a .json or .md suffix
+
+        Returns:
+            The two file paths
+        """
+        path = Path(output_path)
+        # Any other dot is part of the name: cutting at it would let "w2.2024" overwrite "w2.2023".
+        if path.suffix.lower() in (".json", ".md"):
+            path = path.with_suffix("")
+        return path.with_name(f"{path.name}.json"), path.with_name(f"{path.name}.md")
 
     @staticmethod
     def _exportable_metadata(document: Document) -> dict[str, Any]:

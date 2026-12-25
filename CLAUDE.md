@@ -298,7 +298,8 @@ Benchmarking (benchmarking/)
 - When multiple parsers have same priority, registration order determines precedence
 
 **Chunking Strategies**:
-- **Token Chunker** (`basic`): Simple token-based segmentation, preserves table integrity
+- **Token Chunker** (`basic`): Simple token-based segmentation. A table stays in one chunk when it fits;
+  a larger one is split between rows with its header repeated
 - **By-Title Chunker** (`by_title`): Section-aware, preserves document structure, combines small sections
 - **Hybrid Chunker** (`HybridDocumentChunker`): Needs a Document from `docling_json_to_document`. Follows the
   Docling tree, enforces a token cap with a Hugging Face tokenizer, and raises `ChunkingError` for a chunk
