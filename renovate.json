@@ -153,9 +153,7 @@
         "pymupdf",
         "pymupdf4llm",
         "marker-pdf",
-        "docling",
-        "pdfplumber",
-        "pypdf"
+        "docling-core"
       ],
       "automerge": false,
       "labels": [
@@ -169,7 +167,7 @@
       "description": "Security tooling - always update",
       "matchPackageNames": [
         "bandit",
-        "safety",
+        "pip-audit",
         "semgrep"
       ],
       "automerge": true,

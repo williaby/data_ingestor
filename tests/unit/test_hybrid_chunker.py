@@ -186,6 +186,22 @@ def test_large_table_under_a_heading_respects_token_cap() -> None:
     assert "r39c2" in cells  # no row was lost
 
 
+@pytest.mark.parametrize("cap", [32, 64])
+def test_split_table_keeps_every_cell_whole(cap: int) -> None:
+    """A split table must not be cut inside a cell or gain Markdown table syntax."""
+    rows, cols = 40, 3
+    chunks = HybridDocumentChunker(WordTokenizer(max_tokens=cap)).chunk_document(
+        _document(build_large_table_docling_json(rows=rows, cols=cols, heading_words=7)),
+    )
+
+    assert len(chunks) > 1
+    assert not any("|" in chunk.content for chunk in chunks)
+    for row in range(1, rows):
+        for col in range(1, cols):
+            cell = f"r{row}c0, h{col} = r{row}c{col}"
+            assert any(cell in chunk.content for chunk in chunks), cell
+
+
 def test_chunk_that_cannot_be_brought_under_the_cap_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """If re-splitting keeps producing over-cap text, fail instead of emitting an over-cap chunk."""
 

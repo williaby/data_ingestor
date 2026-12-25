@@ -84,6 +84,16 @@ class _CappedTokenizer(BaseTokenizer):
         return self.base.get_tokenizer()
 
 
+def _hybrid_chunker(tokenizer: BaseTokenizer, merge_peers: bool) -> HybridChunker:
+    """Build the docling-core chunker with the one table setting that suits this project.
+
+    Tables are serialized as "row, column = value" text, so each cell already names its row and
+    column and there is no header row. Header repetition would treat the first line of that text as
+    a header: it cuts cells in the middle and, from docling-core 2.110, adds a stray "| - |" line.
+    """
+    return HybridChunker(tokenizer=tokenizer, merge_peers=merge_peers, repeat_table_header=False)
+
+
 # #CRITICAL: Citation Integrity: Every chunk must carry a page; a chunk without one is an error
 # #VERIFY: tests/unit/test_hybrid_chunker.py::test_chunk_without_page_provenance_is_an_error
 # #CRITICAL: Consent and confidentiality: chunks must never carry an unset flag or identity
@@ -107,7 +117,7 @@ class HybridDocumentChunker:
             tokenizer: Tokenizer carrying the token cap (see ``load_tokenizer``)
             merge_peers: Merge undersized sibling chunks
         """
-        self._chunker = HybridChunker(tokenizer=tokenizer, merge_peers=merge_peers)
+        self._chunker = _hybrid_chunker(tokenizer, merge_peers=merge_peers)
         self._tokenizer = tokenizer
 
     @classmethod
@@ -205,7 +215,7 @@ class HybridDocumentChunker:
         for _ in range(_MAX_RESPLIT_ATTEMPTS):
             if budget <= 0:
                 break
-            capped = HybridChunker(tokenizer=_CappedTokenizer(base=self._tokenizer, cap=budget), merge_peers=False)
+            capped = _hybrid_chunker(_CappedTokenizer(base=self._tokenizer, cap=budget), merge_peers=False)
             serializer = capped.serializer_provider.get_serializer(doc=docling_doc)
             segments = capped.segment(dl_chunk, budget, serializer)
             pieces = [self._measure(DocChunk(text=segment, meta=dl_chunk.meta)) for segment in segments]

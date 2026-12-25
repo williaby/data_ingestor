@@ -564,9 +564,9 @@ class TestLintingAndFormatSessions:
 
         noxfile.security(mock_session)
 
-        # Verify safety check
-        safety_calls = [c for c in mock_session.run.call_args_list if "safety" in str(c[0])]
-        assert len(safety_calls) > 0
+        # Verify dependency vulnerability audit
+        audit_calls = [c for c in mock_session.run.call_args_list if "pip-audit" in str(c[0])]
+        assert len(audit_calls) > 0
 
         # Verify bandit
         bandit_calls = [c for c in mock_session.run.call_args_list if "bandit" in str(c[0])]
