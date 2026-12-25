@@ -59,12 +59,16 @@ def sync_documents(
     without text. A document in the updated listing is converted and chunked again; a consented
     tax return that was not updated is left as it is.
 
+    The run has two passes. The first settles everything that needs no conversion, so every
+    withdrawal and deletion is on disk before the first file is converted: a conversion can take
+    minutes, and a run can be stopped partway. The second converts and chunks what the first queued.
+
     Consent is checked again against the document's current record just before conversion and
     just before the chunk set is written, so consent withdrawn in between never reaches disk.
 
     A tax return that was deleted in the document store no longer appears in any listing and
-    answers 404. After the listings, every stored chunk set that is a tax return by its own fields
-    and was not reached above is looked up: a document that is gone has its stored set rewritten
+    answers 404. In the first pass, every stored chunk set that is a tax return by its own fields
+    and is in neither listing is looked up: a document that is gone has its stored set rewritten
     without text, and one that exists but sits outside the Tax Returns category is reconciled like
     any other. A 404 met while chunking a tax return is handled the same way.
 
@@ -96,12 +100,18 @@ def sync_documents(
     report = SyncReport(newest_updated_at=max((r.updated_at for r in updated), default=None))
     sync = _Sync(client, settings, output_dir, report)
     updated_ids = {record.id for record in updated}
-    candidates = {record.id: record for record in [*tax_returns, *updated]}
+    # The Tax Returns listing is read second, so for a document in both it is the newer copy.
+    candidates = {record.id: record for record in [*updated, *tax_returns]}
+    # #CRITICAL: Security: consent and deletions are settled for every document before any
+    # conversion starts, so a slow, failing or killed conversion cannot leave withdrawn text behind
+    # #VERIFY: tests/unit/test_chunk_from_llc_manager.py::test_every_consent_withdrawal_is_on_disk_before_the_first_conversion
     for record in sorted(candidates.values(), key=lambda r: (r.updated_at, str(r.id))):
-        sync.guarded(str(record.id), sync.sync_record, record, record.id in updated_ids)
+        sync.guarded(str(record.id), sync.check_listed, record, record.id in updated_ids)
     for document_id in stored_tax_return_ids(output_dir):
         if uuid.UUID(document_id) not in candidates:
-            sync.guarded(document_id, sync.sync_stored, document_id)
+            sync.guarded(document_id, sync.check_stored, document_id)
+    for record in sync.pending:
+        sync.guarded(str(record.id), sync.chunk, record)
     return report
 
 
@@ -114,6 +124,7 @@ class _Sync:
         self._output_dir = output_dir
         self._report = report
         self._file_mode = int(settings.chunks_file_mode, 8)
+        self.pending: list[DocumentRecord] = []  # what the second pass converts
 
     def guarded(self, document_id: str, step: Callable[..., None], *args: object) -> None:
         """Run one document's step; a failure is recorded and does not stop the run."""
@@ -170,16 +181,16 @@ class _Sync:
 
     # -- documents -------------------------------------------------------------------
 
-    def sync_stored(self, document_id: str) -> None:
+    def check_stored(self, document_id: str) -> None:
         """Check a stored tax return the listings did not reach (deleted, or in another category)."""
         record = self._client.get_document(document_id)
         if record is None:
             self._withdraw_gone(document_id)
         else:
-            self.sync_record(record, in_updated=False)
+            self.check_listed(record, in_updated=False)
 
-    def sync_record(self, listed: DocumentRecord, in_updated: bool) -> None:
-        """Reconcile consent for one listed document, then chunk it when it needs chunking."""
+    def check_listed(self, listed: DocumentRecord, in_updated: bool) -> None:
+        """Reconcile consent for one document, then queue it when it needs chunking."""
         document_id = str(listed.id)
         action = self._reconcile(listed)
         if self._settled(action, document_id):
@@ -187,9 +198,10 @@ class _Sync:
         if not in_updated and action is not ConsentAction.CHUNK:
             self._report.unchanged.append(document_id)
             return
-        self._chunk(listed)
+        self.pending.append(listed)
 
-    def _chunk(self, listed: DocumentRecord) -> None:
+    def chunk(self, listed: DocumentRecord) -> None:
+        """Convert, chunk and write one queued document, checking it again before each step."""
         document_id = str(listed.id)
         # The listing can be out of date by the time the document is reached: use its current record.
         current = self._client.get_document(listed.id)

@@ -656,6 +656,66 @@ def test_a_failed_withdrawal_write_fails_the_run_and_the_others_still_run(
     assert other["id"] in written(out)
 
 
+def test_every_consent_withdrawal_is_on_disk_before_the_first_conversion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    # a conversion can take minutes, fail, or be where the job is killed
+    withdrawn = make_tax_return(consent_on_file=True, updated_at=T0 + timedelta(hours=2))
+    deleted = make_tax_return(consent_on_file=True, updated_at=T0 + timedelta(hours=3))
+    api = FakeDocumentsApi([withdrawn, deleted])
+    use_api(monkeypatch, api)
+    out = tmp_path / "out"
+    write_consented_set(out, withdrawn)
+    slow = api.add(make_document(updated_at=T0))  # earlier than both, so it comes first in order
+    api.set_consent(withdrawn["id"], False)
+    api.delete(deleted["id"])
+    text_at_first_conversion: list[int] = []
+    pipeline.on_convert = lambda _path: text_at_first_conversion.extend(
+        len(load(out, doc["id"])["chunks"]) for doc in (withdrawn, deleted)
+    )
+    pipeline.errors[slow["id"]] = ConversionError("docling-serve returned HTTP 504")
+
+    result = run(out)
+
+    assert text_at_first_conversion == [0, 0], result.output
+    # each document is reported once
+    assert "Chunked 0, withdrawn 2, skipped 0, unchanged 0" in result.output
+    assert "failed 1" in result.output
+
+
+def test_consent_withdrawn_between_the_two_listings_is_applied_before_any_conversion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    taxed = make_tax_return(consent_on_file=True, updated_at=T0 + timedelta(hours=1))
+    api = FakeDocumentsApi([taxed])
+    use_api(monkeypatch, api)
+    out = tmp_path / "out"
+    write_consented_set(out, taxed)
+    api.add(make_document(updated_at=T0))
+    real_list = api._list
+
+    def withdraw_after_the_first_listing(query: dict[str, str]) -> httpx.Response:
+        response = real_list(query)
+        if "category" not in query:
+            api.set_consent(taxed["id"], False)
+        return response
+
+    monkeypatch.setattr(api, "_list", withdraw_after_the_first_listing)
+    text_at_first_conversion: list[int] = []
+    pipeline.on_convert = lambda _path: text_at_first_conversion.append(len(load(out, taxed["id"])["chunks"]))
+
+    result = run(out)
+
+    assert result.exit_code == 0, result.output
+    assert text_at_first_conversion == [0]
+
+
 # --- deleted tax returns ------------------------------------------------------------------
 
 
