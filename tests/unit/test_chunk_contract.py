@@ -37,7 +37,10 @@ def _chunk(content: str, page: int) -> Chunk:
 
 def _valid() -> ChunkSet:
     return build_chunk_set(
-        DOC_ID, [_chunk(DOC_TEXT, 1), _chunk("Second page", 2)], "hybrid", document_fields=DOC_FIELDS
+        DOC_ID,
+        [_chunk(DOC_TEXT, 1), _chunk("Second page", 2)],
+        "hybrid",
+        document_fields=DOC_FIELDS,
     )
 
 
