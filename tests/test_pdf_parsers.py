@@ -1405,8 +1405,16 @@ class TestPyMuPDF4LLMKeepsTextLayer:
         assert document.status == ProcessingStatus.REQUIRES_REVIEW
         assert document.metadata["pages_from_text_layer"] == [2, 3]
 
-    def test_repeated_merged_cells_do_not_hide_a_left_out_line(self, tmp_path: Path) -> None:
-        """Markdown writes a merged cell once for each column, so counting letters alone would miss the loss."""
+    @pytest.mark.parametrize(
+        "label",
+        [
+            "Deceased filed",  # its letters also occur in the cell
+            "Capital schedule",  # its words do too
+            "capital gain",  # it is inside the cell, so a second copy of the cell seems to hold it
+        ],
+    )
+    def test_repeated_merged_cells_do_not_hide_a_left_out_line(self, tmp_path: Path, label: str) -> None:
+        """Markdown writes a merged cell once for each column, and the copies must not stand in for lost text."""
         pdf_path = tmp_path / "merged.pdf"
         columns, rows = [72, 220, 370, 520], [100, 122, 144, 166]
         with fitz.open() as pdf:
@@ -1419,13 +1427,13 @@ class TestPyMuPDF4LLMKeepsTextLayer:
                 for c, cell in enumerate(row):
                     page.insert_text((columns[c] + 4, rows[r] + 15), cell)
             page.insert_text((76, rows[2] + 15), "Qualified dividends and capital gain schedule")
-            page.insert_text((40, 500), "Deceased filed", rotate=90)  # every letter also occurs in the cell
+            page.insert_text((40, 500), label, rotate=90)
             pdf.save(pdf_path)
 
         result = PyMuPDF4LLMParser().parse(Document(source_path=str(pdf_path), format=DocumentFormat.PDF))
 
         assert result.elements[0].content.count("Qualified dividends") == 3  # what hides the loss
-        assert [e.content for e in result.elements[1:]] == ["Deceased filed"]
+        assert [e.content for e in result.elements[1:]] == [label]
         assert result.metadata["pages_from_text_layer"] == [1]
 
     def test_a_link_target_is_not_read_as_part_of_the_line(self, tmp_path: Path) -> None:

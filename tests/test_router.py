@@ -725,6 +725,31 @@ class TestCallerMetadataAndSkipReasons:
         assert document.metadata["subject"] == "Made-up subject"
         assert document.metadata["page_count"] == 1
 
+    def test_routing_a_document_again_replaces_what_the_first_parse_said(self, tmp_path: Path) -> None:
+        """Only what the caller said outranks the parser; what an earlier parse found does not."""
+        pdf_path = tmp_path / "growing.pdf"
+        with fitz.open() as pdf:
+            pdf.new_page().insert_text((72, 100), "Made-up wages")
+            pdf.new_page()  # no text: flagged, with a warning
+            pdf.save(pdf_path)
+        router = DocumentRouter()
+        router.parser_registry.register(PyMuPDFParser(), [DocumentFormat.PDF])
+        document = router.create_document(source_path=pdf_path, metadata={"title": "2024 W-2"})
+        router.route_document(document)
+        assert document.metadata["pages_without_text"] == [2]
+
+        with fitz.open() as pdf:
+            for text in ("Made-up wages", "Made-up deductions", "Made-up totals"):
+                pdf.new_page().insert_text((72, 100), text)
+            pdf.save(pdf_path)
+        router.route_document(document)
+
+        assert document.status == ProcessingStatus.COMPLETED
+        assert document.metadata["title"] == "2024 W-2"
+        assert document.metadata["page_count"] == 3
+        assert "pages_without_text" not in document.metadata
+        assert "parser_warnings" not in document.metadata
+
     def test_size_limit_is_named_in_the_error(self, mock_parser_class, temp_test_file: Path) -> None:
         """A file over the limit fails with the size and the limit, not an empty list of errors."""
         router = DocumentRouter()

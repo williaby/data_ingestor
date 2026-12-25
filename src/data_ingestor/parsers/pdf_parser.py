@@ -132,6 +132,29 @@ def _unmatched_lines(blocks: list[list[str]], kept: str) -> list[list[str]]:
     return [[line for n, line in enumerate(block) if (b, n) not in matched] for b, block in enumerate(blocks)]
 
 
+def _kept_letters(found: list[DocumentElement], layer: str) -> str:
+    """The letters of a page's elements, with a table cell counted no more often than the page has it.
+
+    pymupdf4llm writes a merged cell once for every column and row it covers, and the spare copies
+    would stand in for lost text.
+
+    Args:
+        found: The elements made from the page's markdown
+        layer: The letters of the page's text layer
+    """
+    parts: list[str] = []
+    cells: Counter[str] = Counter()
+    for element in found:
+        if element.element_type != ElementType.TABLE:
+            parts.append(_letters(element.content))
+            continue
+        for letters in map(_letters, element.content.split("|")):
+            cells[letters] += 1
+            if cells[letters] <= max(layer.count(letters), 1):
+                parts.append(letters)
+    return "".join(parts)
+
+
 def _left_out_elements(page: fitz.Page, page_number: int, found: list[DocumentElement]) -> list[DocumentElement]:
     """Paragraphs for the text of a page that its markdown left out, one for each text block.
 
@@ -148,13 +171,12 @@ def _left_out_elements(page: fitz.Page, page_number: int, found: list[DocumentEl
         Elements to add to the page; empty if the markdown holds the letters and words of the text layer
     """
     blocks = _text_layer_lines(page)
-    layer = Counter(_letters("".join(chain.from_iterable(blocks))))
-    kept = _letters("\n".join(element.content for element in found))
+    layer = _letters("".join(chain.from_iterable(blocks)))
+    kept = _kept_letters(found, layer)
     missing = _unmatched_lines(blocks, kept)
-    # A line that only moved, as between table cells, is neither short of letters nor has an unknown word.
-    # Words are checked too because markdown repeats merged cells, which can make up for lost letters.
+    # A line that only moved, as between table cells, is neither short of letters nor has an unknown word
     unknown = any(_letters(word) not in kept for line in chain.from_iterable(missing) for word in line.split())
-    if not (unknown or layer - Counter(kept)):
+    if not (unknown or Counter(layer) - Counter(kept)):
         return []
     return [
         DocumentElement(
