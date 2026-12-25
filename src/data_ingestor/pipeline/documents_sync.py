@@ -294,6 +294,7 @@ class _Sync:
         # #CRITICAL: Security: consent can be withdrawn, or the document deleted, while the file
         # converts, so the record is read again before anything is written
         # #VERIFY: tests/unit/test_chunk_from_llc_manager.py::test_consent_withdrawn_while_the_document_is_converting_is_not_written
+        # and test_a_record_that_changed_during_conversion_is_not_written_and_is_retried (labels, entity)
         latest = self._client.get_document(listed.id)
         if self._vanished(latest, listed) or latest is None:
             return

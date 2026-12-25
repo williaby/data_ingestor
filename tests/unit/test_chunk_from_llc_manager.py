@@ -851,6 +851,44 @@ def test_consent_withdrawn_while_converting_a_first_chunk_set_leaves_no_text(
     assert written(out) == set()
 
 
+@pytest.mark.parametrize(
+    "changes",
+    [
+        # a new upload under the same labels: only the time says so
+        {"updated_at": (T0 + timedelta(hours=1)).isoformat()},
+        # a label changed without the time moving
+        {"is_confidential": True},
+        {"entity_id": "22222222-2222-4222-8222-222222222222", "updated_at": (T0 + timedelta(hours=1)).isoformat()},
+    ],
+    ids=["updated_at", "label", "both"],
+)
+def test_a_record_that_changed_during_conversion_is_not_written_and_is_retried(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+    changes: dict[str, Any],
+) -> None:
+    doc = make_document(updated_at=T0, is_confidential=False)
+    api = FakeDocumentsApi([doc])
+    use_api(monkeypatch, api)
+    out = tmp_path / "out"
+    assert run(out).exit_code == 0
+    before = (out / f"{doc['id']}.json").read_bytes()
+    pipeline.on_convert = lambda _path: doc.update(changes)
+
+    result = run(out)
+
+    assert result.exit_code == 1
+    assert f"{doc['id']}: the record changed while the file was converted" in result.output
+    assert (out / f"{doc['id']}.json").read_bytes() == before  # nothing built from the old record
+    pipeline.on_convert = None
+    retried = run(out)
+    assert retried.exit_code == 0, retried.output
+    assert load(out, doc["id"])["is_confidential"] is doc["is_confidential"]
+    assert load(out, doc["id"])["entity_id"] == doc["entity_id"]
+
+
 def test_a_failed_withdrawal_write_fails_the_run_and_the_others_still_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
