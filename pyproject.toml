@@ -53,9 +53,9 @@ dependencies = [
     # emits, or lack the table header handling the hybrid chunker is written against.
     # Its [chunking] extra supplies transformers (AutoTokenizer in chunking/hybrid_chunker.py).
     # transformers is deliberately not declared here; uv.lock sets the resolved version.
-    # pillow arrives through this and is not declared either. uv.lock holds it at 10.4.0 for now: every
-    # release has GHSA-rr9w-vmjp-9cg9 (moderate, no fix yet), and the dependency review gate rejects any
-    # change to a package with an open advisory.
+    # pillow arrives through this and is not declared either. Every release has GHSA-rr9w-vmjp-9cg9
+    # (moderate, no fix yet), so the dependency review gate stops a change of its version unless that
+    # advisory is exempted.
     "docling-core[chunking]>=2.110.0,<3",
 ]
 

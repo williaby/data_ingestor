@@ -182,12 +182,10 @@ gap is in the DOM design.
 3. Should `process` exit non-zero when a result needs review?
 4. Should Marker stay the first-choice PDF parser, given the failures in section 4?
 5. Should invisible PDF text stay in the output of `process`?
-6. `pillow` is held at 10.4.0 because every release has advisory GHSA-rr9w-vmjp-9cg9 and the dependency review
-   gate rejects a change to such a package. Exempt the advisory, or wait for a fix?
-7. The release workflow is set up to publish to PyPI as `data-ingestor`. A different project already uses that name
+6. The release workflow is set up to publish to PyPI as `data-ingestor`. A different project already uses that name
    there.
-8. `CODEOWNERS` names the account `Byron`, while the repository belongs to `williaby`. Confirm which is right.
-9. Older open pull requests need a keep or close decision. One of them, 30, adds a REST API, which is out of
+7. `CODEOWNERS` names the account `Byron`, while the repository belongs to `williaby`. Confirm which is right.
+8. Older open pull requests need a keep or close decision. One of them, 30, adds a REST API, which is out of
    scope.
 
 ## 8. Out of scope
