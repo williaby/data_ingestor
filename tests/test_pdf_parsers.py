@@ -1823,3 +1823,48 @@ def test_images_that_cannot_be_listed_do_not_lose_the_text(
     assert result.success, result.error_message
     assert [element.content for element in result.elements] == ["Made-up text that is perfectly readable."]
     assert "Page 1: its images could not be listed" in result.warnings
+
+
+class TestPyMuPDFParserUntrustedInput:
+    """A file that only claims to be a PDF, and a PDF whose document information is hostile."""
+
+    def test_a_file_that_is_not_a_pdf_is_refused(self, tmp_path: Path) -> None:
+        # MuPDF opens SVG, EPUB and images too, whatever the file is called
+        path = tmp_path / "drawing.pdf"
+        path.write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">'
+            '<text x="10" y="40">Made-up words</text></svg>',
+            encoding="utf-8",
+        )
+
+        result = PyMuPDFParser().parse(Document(source_path=str(path), format=DocumentFormat.PDF))
+
+        assert result.success is False
+        assert result.elements == []
+        assert "not a PDF" in (result.error_message or "")
+
+    def test_control_characters_and_overlong_values_are_cleaned_from_the_information(self, tmp_path: Path) -> None:
+        path = tmp_path / "hostile.pdf"
+        with fitz.open() as pdf:
+            pdf.new_page().insert_text((72, 100), "Made-up words.")
+            pdf.set_metadata({"title": "Made\x00up\x1b[31m\x7f\x9btitle", "keywords": "k" * 100_000})
+            pdf.save(path)
+
+        result = PyMuPDFParser().parse(Document(source_path=str(path), format=DocumentFormat.PDF))
+
+        assert result.success is True
+        title = result.metadata["title"]
+        assert not [char for char in title if ord(char) < 32 or 127 <= ord(char) < 160]
+        assert title.startswith("Made")
+        assert title.endswith("title")
+        assert len(result.metadata["keywords"]) == 4096
+
+    def test_a_failure_to_open_keeps_its_cause(self, tmp_path: Path) -> None:
+        path = tmp_path / "broken.pdf"
+        path.write_bytes(b"%PDF-1.7\n")
+
+        with patch("data_ingestor.parsers.pdf_parser.fitz.open", side_effect=RuntimeError("synthetic cause")):
+            result = PyMuPDFParser().parse(Document(source_path=str(path), format=DocumentFormat.PDF))
+
+        assert result.success is False
+        assert "synthetic cause" in (result.error_message or "")

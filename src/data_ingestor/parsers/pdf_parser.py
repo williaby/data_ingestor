@@ -42,6 +42,16 @@ _MARKDOWN_ONLY = re.compile(r"<br>|\]\([A-Za-z][A-Za-z0-9+.-]*:(?:[^()\n]|\([^()
 _UNREADABLE = ("zlib error", "read error", "syntax error", "premature end of data", "invalid character in hex")
 
 
+# C0, DEL and C1 control characters, which a crafted PDF can put in its document information
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_MAX_INFORMATION_CHARS = 4096
+
+
+def _information_value(value: object) -> str:
+    """Make one document information value safe to carry into the output."""
+    return _CONTROL_CHARACTERS.sub(" ", str(value or "")).strip()[:_MAX_INFORMATION_CHARS]
+
+
 def _open_pdf(path: str) -> fitz.Document:
     """Open a PDF with MuPDF's message buffer emptied, so that _report_gaps reads only this file's."""
     fitz.TOOLS.reset_mupdf_warnings()
@@ -349,6 +359,11 @@ class PyMuPDFParser(BaseParser):
             # #CRITICAL: External Resources: File may be corrupted or password-protected
             # #VERIFY: Handle encryption and corruption gracefully
             with closing(_open_pdf(document.source_path)) as pdf_doc:
+                # MuPDF also opens images, SVG and e-books, whatever the file is called
+                if not pdf_doc.is_pdf:
+                    msg = "the file is not a PDF"
+                    raise ValueError(msg)
+
                 # Extract metadata
                 metadata = self._extract_metadata(pdf_doc)
 
@@ -433,17 +448,19 @@ class PyMuPDFParser(BaseParser):
         """
         metadata = pdf_doc.metadata or {}
 
-        return {
-            "title": metadata.get("title", ""),
-            "author": metadata.get("author", ""),
-            "subject": metadata.get("subject", ""),
-            "keywords": metadata.get("keywords", ""),
-            "creator": metadata.get("creator", ""),
-            "producer": metadata.get("producer", ""),
-            "creation_date": metadata.get("creationDate", ""),
-            "modification_date": metadata.get("modDate", ""),
-            "page_count": len(pdf_doc),
+        keys = {
+            "title": "title",
+            "author": "author",
+            "subject": "subject",
+            "keywords": "keywords",
+            "creator": "creator",
+            "producer": "producer",
+            "creation_date": "creationDate",
+            "modification_date": "modDate",
         }
+        information: dict[str, Any] = {name: _information_value(metadata.get(key)) for name, key in keys.items()}
+        information["page_count"] = len(pdf_doc)
+        return information
 
     def _classify_text_block(self, text: str, font_size: float) -> ElementType:
         """Classify text block based on content and formatting.

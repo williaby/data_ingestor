@@ -1,8 +1,15 @@
 """Marker LLM mode must not be able to send document text off the machine."""
 
+import os
 import sys
+import threading
+import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
 from data_ingestor.core.exceptions import ConfigurationError
@@ -14,8 +21,82 @@ LOCAL = "http://127.0.0.1:8081/v1"
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in ("MARKER_USE_LLM", "MARKER_LLM_BASE_URL", "OPENROUTER_API_KEY"):
-        monkeypatch.delenv(name, raising=False)
+    proxies = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
+    for name in ("MARKER_USE_LLM", "MARKER_LLM_BASE_URL", "OPENROUTER_API_KEY", *proxies, *map(str.lower, proxies)):
+        monkeypatch.setenv(name, "")  # so that what the code under test sets is undone afterwards
+        monkeypatch.delenv(name)
+
+
+@contextmanager
+def _listener(seen: list[str]) -> Iterator[str]:
+    """A loopback server that records the requests it gets; yields its base URL."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            seen.append(self.path)
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_bypassing_every_proxy_stays_that_way(monkeypatch: pytest.MonkeyPatch) -> None:
+    """urllib reads "*" as every host only while it stands alone."""
+    monkeypatch.setenv("NO_PROXY", "*")
+
+    require_local_llm_endpoint(LOCAL)
+
+    assert os.environ["NO_PROXY"] == os.environ["no_proxy"] == "*"
+    assert urllib.request.proxy_bypass_environment("elsewhere.example.test")
+
+
+@pytest.mark.parametrize(
+    ("lowercase", "uppercase"),
+    [("internal.example.test", "internal.example.test,::1/128"), ("", "[::1]")],
+)
+def test_each_exception_list_keeps_its_own_entries(
+    lowercase: str,
+    uppercase: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """httpx reads one of the two lists, and an entry it cannot parse breaks every client if copied into it."""
+    monkeypatch.setenv("no_proxy", lowercase)
+    monkeypatch.setenv("NO_PROXY", uppercase)
+
+    require_local_llm_endpoint(LOCAL)
+
+    with httpx.Client():
+        pass
+    assert os.environ["no_proxy"] == ",".join(filter(None, [lowercase, "127.0.0.1"]))
+    assert os.environ["NO_PROXY"] == f"{uppercase},127.0.0.1"
+
+
+@pytest.mark.parametrize("variable", ["HTTP_PROXY", "http_proxy", "ALL_PROXY"])
+def test_a_proxy_in_the_environment_does_not_get_the_requests(monkeypatch: pytest.MonkeyPatch, variable: str) -> None:
+    """HTTP clients send even loopback requests to a configured proxy, which may be another machine."""
+    to_model: list[str] = []
+    to_proxy: list[str] = []
+    with _listener(to_model) as model, _listener(to_proxy) as proxy:
+        monkeypatch.setenv(variable, proxy)
+        monkeypatch.setenv("NO_PROXY", "internal.example.test")
+
+        require_local_llm_endpoint(f"{model}/v1")
+        with httpx.Client() as client:
+            client.post(f"{model}/v1/chat/completions", content=b"made-up private text")
+
+    assert (to_model, to_proxy) == (["/v1/chat/completions"], [])
+    assert os.environ["NO_PROXY"] == os.environ["no_proxy"] == "internal.example.test,127.0.0.1"
 
 
 @pytest.mark.parametrize(
@@ -49,6 +130,12 @@ def test_loopback_urls_are_accepted(url: str) -> None:
         "ftp://localhost/v1",
         "localhost:8081",
         "not a url",
+        "http://192.0.2.2\\@127.0.0.1:8081/v1",  # requests reads the host as 192.0.2.2
+        "http://model.invalid\\@127.0.0.1/v1",
+        "http://user@127.0.0.1:8081/v1",
+        "http://[::1%lo]:8081/v1",
+        " http://127.0.0.1:8081/v1",
+        "http://127.0.0.1:8081/v1\n",
     ],
 )
 def test_non_loopback_urls_are_refused(url: str | None) -> None:
