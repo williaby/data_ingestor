@@ -106,11 +106,6 @@ class Settings(BaseSettings):
     enable_quality_checks: bool = True
     flag_for_review_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
 
-    # API settings
-    api_host: str = "0.0.0.0"
-    api_port: int = 8000
-    api_workers: int = 1
-
     # Rate limiting for web scraping
     web_scraping_delay: float = 1.0  # seconds between requests
     respect_robots_txt: bool = True
