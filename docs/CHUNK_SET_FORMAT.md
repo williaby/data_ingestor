@@ -119,10 +119,10 @@ on many sets that have chunks.
 ## 7. What a reader is not told
 
 - A document that is not a tax return and is deleted from the store keeps its chunk set, unchanged, with its text.
-- A run that fails for a document leaves the old file as it was, old labels included: a new `entity_id`,
-  `is_confidential` or `category` does not reach the reader until a later run gets through that document. Withdrawn
-  consent is applied before any conversion, so a failed conversion does not delay it. `sha256` shows which version of
-  the file the text came from.
+- A run that fails for a document can leave its older text in place, with `sha256` showing which version of the
+  file it came from. Text is not left behind under labels that no longer apply: before any conversion, a run removes
+  the text if `entity_id`, `is_confidential` or the file's hash changed, and applies the other current labels.
+  Withdrawn consent is applied the same way. A record that changes while its file converts is applied by the next run.
 - Consent withdrawal and tax return deletion reach the directory only when `chunk --from-llc-manager` next runs.
 
 ## 8. Checking a file
