@@ -25,7 +25,10 @@ requires_marker = pytest.mark.skipif(
 def _fake_marker_modules() -> dict[str, MagicMock]:
     """Stand-ins for the marker modules MarkerParser imports, for environments without the extra."""
     names = ("marker", "marker.config", "marker.config.parser", "marker.converters", "marker.converters.pdf")
-    return {name: MagicMock() for name in (*names, "marker.models")}
+    modules = {name: MagicMock() for name in (*names, "marker.models", "marker.settings", "surya", "surya.settings")}
+    modules["surya.settings"].settings.SURYA_INFERENCE_URL = None
+    modules["surya.settings"].settings.SURYA_INFERENCE_HOST = "127.0.0.1"
+    return modules
 
 
 class TestPyMuPDFParser:

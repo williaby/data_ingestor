@@ -1,11 +1,24 @@
 """Guard that keeps document text on the machine when an LLM endpoint is configured."""
 
 import ipaddress
+import urllib.request
 from urllib.parse import urlparse
 
 import httpx
 
 from data_ingestor.core.exceptions import ConfigurationError
+
+
+def is_loopback_host(host: str) -> bool:
+    """True only for the name localhost or a loopback address. Names are never resolved."""
+    if host == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    # An IPv4-mapped address is loopback to some Python releases only
+    return address.is_loopback and getattr(address, "ipv4_mapped", None) is None
 
 
 def is_loopback_url(url: str | None) -> bool:
@@ -25,14 +38,7 @@ def is_loopback_url(url: str | None) -> bool:
         return False
     if parsed.scheme not in {"http", "https"} or not host or "@" in parsed.netloc or "%" in host:
         return False
-    if host == "localhost":
-        return True
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    # An IPv4-mapped address is loopback to some Python releases only
-    return address.is_loopback and getattr(address, "ipv4_mapped", None) is None
+    return is_loopback_host(host)
 
 
 def local_http_client() -> httpx.Client:
@@ -45,6 +51,20 @@ def local_http_client() -> httpx.Client:
     """
     # With its own transport httpx mounts no proxy, and the transport still reads SSL_CERT_FILE
     return httpx.Client(transport=httpx.HTTPTransport(), follow_redirects=False)
+
+
+def proxy_applies(scheme: str, host: str) -> bool:
+    """True when a client that reads the proxy settings, as httpx and openai do, may proxy ``scheme://host``.
+
+    Only an exact ``no_proxy`` entry for the host, or ``*``, counts as an exception. httpx reads other forms
+    differently from the standard library (``.localhost`` does not exempt ``localhost``), and it ignores the
+    exceptions of the macOS and Windows system settings.
+    """
+    proxies = urllib.request.getproxies()
+    if not (proxies.get(scheme) or proxies.get("all")):
+        return False
+    exempt = {entry.strip().lower() for entry in proxies.get("no", "").split(",")}
+    return not exempt & {"*", host.lower()}
 
 
 def require_local_llm_endpoint(url: str | None) -> None:

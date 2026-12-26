@@ -1,6 +1,7 @@
 """PDF parser implementations."""
 
 import logging
+import os
 import re
 import time
 import unicodedata
@@ -10,6 +11,7 @@ from functools import lru_cache
 from itertools import chain
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urlparse
 
 import fitz  # PyMuPDF  # type: ignore[import-untyped]
 
@@ -23,7 +25,17 @@ from data_ingestor.core.models import (
     ElementType,
     ParserResult,
 )
-from data_ingestor.utils.llm_endpoint import require_local_llm_endpoint
+from data_ingestor.utils.llm_endpoint import (
+    is_loopback_host,
+    is_loopback_url,
+    proxy_applies,
+    require_local_llm_endpoint,
+)
+
+# #CRITICAL: Privacy: ONNX Runtime, which Marker loads, reports usage to Microsoft as soon as it is
+# imported. This has to be set before that import; a value the operator chose is kept.
+# #VERIFY: tests/unit/test_marker_llm_guard.py::test_onnx_runtime_telemetry_is_off
+os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
 
 logger = logging.getLogger(__name__)
 
@@ -661,6 +673,45 @@ class PyMuPDF4LLMParser(BaseParser):
             fitz.TOOLS.unset_quad_corrections(skipped)
 
 
+def _ocr_server_exposure() -> str | None:
+    """Why page images sent to Marker's OCR server (Surya) could leave this machine, or None.
+
+    Marker's "balanced" mode, its default with a CUDA GPU, posts page images to that server. Surya builds
+    its own HTTP clients, which read the proxy settings, and takes the address from its own settings
+    (the environment or a local.env file).
+    """
+    from surya.settings import settings  # type: ignore[import-not-found,unused-ignore]
+
+    url, host = settings.SURYA_INFERENCE_URL, settings.SURYA_INFERENCE_HOST
+    if not (is_loopback_url(url) if url else is_loopback_host(host)):
+        return "SURYA_INFERENCE_URL or SURYA_INFERENCE_HOST names another machine"
+    # Without a URL, Surya starts its own server on that host and speaks plain HTTP to it
+    scheme = "http"
+    if url:
+        parts = urlparse(url)
+        scheme, host = parts.scheme, str(parts.hostname)
+    if proxy_applies(scheme, host):
+        return "a proxy setting applies to it (add 127.0.0.1 and localhost to NO_PROXY)"
+    return None
+
+
+class _UnavailableOcrModel:
+    """Stands in for Marker's OCR model, which sends page images to a server.
+
+    Every call raises Surya's SpawnError. Marker takes that to mean its server could not start, and reads
+    with its in-process OCR instead, so nothing is sent.
+    """
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        self.disable_tqdm = False  # Marker sets this before each call
+
+    def __call__(self, *_args: Any, **_kwargs: Any) -> Any:
+        from surya.inference.backends.spawn import SpawnError  # type: ignore[import-not-found,unused-ignore]
+
+        raise SpawnError(self.reason)
+
+
 class MarkerParser(BaseParser):
     """PDF parser using Marker for advanced extraction with tables and formulas.
 
@@ -689,8 +740,6 @@ class MarkerParser(BaseParser):
         # LLM configuration with fallback support
         # #CRITICAL: Model Fallback: Primary (free) model may have rate limits or availability issues
         # #VERIFY: Fallback to paid model ensures reliability
-        import os
-
         self.use_llm = os.getenv("MARKER_USE_LLM", "false").lower() == "true"
         self.openrouter_api_key = os.getenv("OPENROUTER_API_KEY")
 
@@ -808,6 +857,7 @@ class MarkerParser(BaseParser):
             from marker.config.parser import ConfigParser
             from marker.converters.pdf import PdfConverter
             from marker.models import create_model_dict
+            from marker.settings import settings as marker_settings
 
             # Load Marker models
             # #CRITICAL: Model Loading: First-time model download can take minutes (~2GB)
@@ -819,6 +869,20 @@ class MarkerParser(BaseParser):
             dtype_str = "float16" if self._gpu_available else "float32"
 
             model_dict = create_model_dict(device=device, dtype=dtype_str)
+
+            # #CRITICAL: Privacy: page images must not go to a proxy or another machine. When they could,
+            # Marker gets an OCR model that cannot send them, and reads them as it does when its server cannot
+            # start. (Its "indra" backend leaves pages with a bad text layer unread, and its "fast" mode
+            # crashes on a blank page.)
+            # #VERIFY: tests/unit/test_marker_llm_guard.py::test_an_exposed_ocr_server_is_not_used
+            server_notice = None
+            exposure = _ocr_server_exposure()
+            if exposure:
+                model_dict["recognition_model"] = _UnavailableOcrModel(exposure)
+                # Only "balanced" mode, Marker's default with a CUDA GPU, would have used the server
+                if marker_settings.TORCH_DEVICE_MODEL == "cuda":
+                    server_notice = f"Marker's OCR server was not used, because {exposure}"
+                    logger.warning(server_notice)
 
             # Create converter with default config
             # #ASSUME: Marker Configuration: Default configuration suitable for most PDFs
@@ -984,6 +1048,8 @@ class MarkerParser(BaseParser):
                 "llm_fallback_used": llm_model_used == self.llm_model_fallback if llm_model_used else False,
             }
             warnings: list[str] = []
+            if server_notice:
+                warnings.append(server_notice)
             with closing(_open_pdf(document.source_path)) as pdf_doc:
                 _report_gaps(pdf_doc, elements, enhanced_metadata, warnings)
 
@@ -1078,6 +1144,10 @@ class MarkerParser(BaseParser):
         config["openai_base_url"] = self.llm_base_url
         config["openai_model"] = llm_model
         config["redo_inline_math"] = True  # Highest quality inline math with LLM
+        # #CRITICAL: Concurrency: Marker renders page crops with pdfium from its LLM threads without a
+        # lock, which can crash the whole process on a document with two tables. One call at a time.
+        # #VERIFY: tests/unit/test_marker_llm_guard.py::test_local_endpoint_is_passed_to_marker_and_no_hosted_url_remains
+        config["max_concurrency"] = 1
 
         # Create ConfigParser and converter
         config_parser = ConfigParser(config)
