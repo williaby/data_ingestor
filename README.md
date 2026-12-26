@@ -60,8 +60,8 @@ With `--from-llc-manager`:
 
 - Set `DATA_INGESTOR_LLC_MANAGER_URL` (https, or http to the same machine) and an API key in
   `DATA_INGESTOR_LLC_MANAGER_API_KEY` or `DATA_INGESTOR_LLC_MANAGER_API_KEY_FILE`.
-- Every run also checks consent on every tax return, whatever `--updated-since` says, and rewrites the chunk set of
-  a withdrawn or deleted tax return without text.
+- Every run that reads its listings also checks consent on every tax return, whatever `--updated-since` says, and
+  rewrites the chunk set of a withdrawn or deleted tax return without text.
 - Exit status 1 means a document failed, or the run could not do its work (for example a missing setting, a listing
   that could not be read, or a busy output directory). A document with no page numbers is listed as unsupported, not
   failed.

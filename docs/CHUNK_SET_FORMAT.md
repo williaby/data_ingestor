@@ -123,14 +123,20 @@ on many sets that have chunks.
 - A document that is not a tax return and is deleted from the store keeps its chunk set, unchanged, with its text.
 - A run that fails for a document can leave its older text in place, with `sha256` showing which version of the
   file it came from.
-- A run that can read its listings leaves no text under labels that no longer apply: before any conversion, it
-  removes the text if `entity_id`, `is_confidential` or the file's hash changed, and applies the other current
-  labels. Withdrawn consent is applied the same way. If the store record has no `sha256`, a replaced file is noticed
-  only when that document is downloaded, just before its own conversion.
-- A run that cannot read a listing leaves documents that are not tax returns as they were, under their old labels.
-  One invalid record is enough, on every run until it is fixed. Stored tax returns are still checked one by one then.
+- A run that reads its listings leaves no listed document's text under labels that no longer apply: before any
+  conversion, it removes the text if `entity_id`, `is_confidential` or the file's hash changed, and applies the other
+  current labels. Withdrawn consent is applied the same way. If the store record has no `sha256`, a replaced file is
+  noticed only when that document is downloaded, just before its own conversion.
+- A run looks at the documents updated since `--updated-since` (all of them without it) and at tax returns. It does
+  not look at any other stored set, so a change older than the mark needs a run without `--updated-since`.
+- If a listing fails because a record is invalid (on every run until it is fixed), stored tax returns are still
+  checked one by one, and other documents stay as they were, under their old labels. On any other listing failure
+  (HTTP error, timeout, rejected key, a total that does not match) the run stops and every stored set, tax returns
+  included, stays as it was.
 - A record that changes while its file converts is applied to the stored file by the same run, and the text just
-  converted is not written. The run reports the document as failed, and the next run converts it again.
+  converted is not written. The run reports the document as failed, and the next run converts it again. Withdrawn
+  consent and deletion found at that point are not failures: they are reported as withdrawn or skipped, and the
+  document is not converted again.
 - Consent withdrawal and tax return deletion reach the directory only when `chunk --from-llc-manager` next runs.
 
 ## 8. Checking a file
