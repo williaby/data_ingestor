@@ -82,6 +82,15 @@ _REQUIRED_FLAG_FIELDS = ("is_confidential", "consent_on_file")
 # List markers that say nothing but "item", written as a dash. Filled and empty circles and boxes are not
 # among them: forms use those to show what was chosen
 _PLAIN_BULLETS = frozenset("*+\u2022\u2023\u2043\u2219\u25e6\u00b7\uf0a7\uf0b7")
+# Word's other bullets reach a PDF's text as private-use characters, which show as nothing readable
+_WORD_BULLETS = {
+    "\uf06e": "\u25a0",  # black square
+    "\uf076": "\u2756",  # four diamonds
+    "\uf0d8": "\u27a2",  # arrowhead
+    "\uf0e0": "\u2192",  # arrow
+    "\uf0fc": "\u2713",  # tick
+    "\uf0a8": "\u2610",  # empty box
+}
 
 _MAX_RESPLIT_ATTEMPTS = 3
 _MAX_ROWS_ABOVE_HEADER = 2  # title rows above the first marked row that are taken into the header
@@ -372,11 +381,24 @@ def _keep_undecoded_formulas(doc: DoclingDocument) -> None:
             item.text = item.orig
 
 
-def _write_plain_bullets_as_dashes(doc: DoclingDocument) -> None:
-    """Give a list item whose marker is only a bullet the Markdown one, as the serializer writes markers as they are."""
+def _set_list_markers(doc: DoclingDocument) -> None:
+    """Set each list item's marker to what a chunk should say, as the serializer writes markers as they are."""
+    # A table cell's items are written on one line: with no mark between them "5" and "000" read as one number,
+    # and a dash before an amount reads as a minus sign
+    in_cells = {
+        id(item)
+        for table in doc.tables
+        for item, _ in doc.iterate_items(root=table, traverse_pictures=True)
+        if isinstance(item, ListItem)
+    }
     for item in doc.texts:
-        if isinstance(item, ListItem) and item.marker in _PLAIN_BULLETS:
-            item.marker = "-"
+        if not isinstance(item, ListItem):
+            continue
+        marker = _WORD_BULLETS.get(item.marker, item.marker)
+        if id(item) in in_cells:
+            item.marker = "\u2022" if not marker or marker in _PLAIN_BULLETS else marker
+        else:
+            item.marker = "-" if marker in _PLAIN_BULLETS else marker  # the Markdown bullet
 
 
 def _demote_headings_in_pictures(doc: DoclingDocument) -> None:
@@ -597,7 +619,7 @@ class HybridDocumentChunker:
             docling_doc = DoclingDocument.model_validate(raw)
             _keep_undecoded_formulas(docling_doc)
             _use_plain_line_breaks(docling_doc)
-            _write_plain_bullets_as_dashes(docling_doc)
+            _set_list_markers(docling_doc)
             _demote_headings_in_pictures(docling_doc)
             _repair_table_headers(docling_doc)
         except TREE_ERRORS:
