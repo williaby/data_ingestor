@@ -10,7 +10,7 @@ import pytest
 
 pytestmark = pytest.mark.unit
 
-# what a child prints must reach us because the handler flushes it, not because nothing was buffered
+# a child's output must be buffered, as it is when piped, for the blocked reader to be a real one
 _BUFFERED = {**os.environ, "PYTHONUNBUFFERED": ""}
 
 # The signal arrives in a finalizer, where an exception raised by a handler is printed and dropped
@@ -27,7 +27,7 @@ class Stopping:
         signal.raise_signal(number)
 
 with ending_on_stop_signals(), removed_if_stopped(Path(sys.argv[2])), removed_if_stopped(Path(sys.argv[3])):
-    print("working")
+    print("working", flush=True)
     Stopping()
     print("went on")
 """
@@ -51,7 +51,7 @@ def test_the_files_are_deleted_and_the_process_ends(number: signal.Signals, tmp_
     )
 
     assert done.returncode == 128 + number, done.stderr
-    assert done.stdout.split() == ["working"]  # it did not go on, and what it had printed was not lost
+    assert done.stdout.split() == ["working"]  # it did not go on
     assert not directory.exists()
     assert not partial.exists()
 
@@ -87,3 +87,34 @@ def test_a_stopped_child_process_leaves_its_parents_files(tmp_path: Path) -> Non
     )
 
     assert done.stdout.split() == [str(128 + signal.SIGTERM), "True"], done.stderr
+
+
+# Output is waiting in the buffer and the pipe is full, because whatever reads it has stalled
+_STOPPED_WITH_A_STALLED_READER = """
+import os, signal, sys
+from data_ingestor.utils.stop_signals import ending_on_stop_signals
+
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+with ending_on_stop_signals():
+    os.set_blocking(1, False)
+    while True:
+        try:
+            os.write(1, b"x" * 4096)
+        except BlockingIOError:
+            break
+    os.set_blocking(1, True)
+    sys.stdout.write("still in the buffer")
+    signal.raise_signal(signal.SIGTERM)
+"""
+
+
+def test_a_stalled_reader_does_not_keep_a_stopped_process_alive() -> None:
+    with subprocess.Popen(  # noqa: S603
+        [sys.executable, "-c", _STOPPED_WITH_A_STALLED_READER],
+        stdout=subprocess.PIPE,
+        env=_BUFFERED,
+    ) as child:
+        try:
+            assert child.wait(timeout=60) == 128 + signal.SIGTERM  # nothing has read the pipe
+        finally:
+            child.kill()
