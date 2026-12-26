@@ -40,7 +40,9 @@ def _keep_system_proxies() -> None:
     """Copy the proxies of the system settings (macOS, Windows) into the environment.
 
     Those settings are read only while the environment has no proxy variable at all, so adding
-    ``no_proxy`` alone would switch them off for every client in the process.
+    ``no_proxy`` alone would switch them off for every client in the process. The system's list of
+    exceptions is not copied, so urllib and requests stop applying it; to keep it, set the proxies and
+    ``NO_PROXY`` in the environment.
     """
     if not urllib.request.getproxies_environment():
         for scheme, url in urllib.request.getproxies().items():
@@ -56,13 +58,19 @@ def _reach_directly(host: str) -> None:
     """
     _keep_system_proxies()
     # Each list keeps its own entries. An empty or unset one starts from the other, since requests reads that
-    # one then, but without the IPv6 ranges and bracketed addresses that break every httpx client.
+    # one then, or from what urllib and httpx read under another spelling of the name. It leaves out the IPv6
+    # ranges and bracketed addresses that break every httpx client, but keeps "scheme://host" entries.
+    spelled_otherwise = urllib.request.getproxies_environment().get("no", "")
     held = {name: os.environ.get(name) for name in ("no_proxy", "NO_PROXY")}
     for name, other in (("no_proxy", "NO_PROXY"), ("NO_PROXY", "no_proxy")):
-        value = held[name] or held[other] or ""
+        value = held[name] or held[other] or spelled_otherwise
         entries = dict.fromkeys(filter(None, (entry.strip() for entry in value.split(","))))
         if not held[name]:
-            entries = {entry: None for entry in entries if "[" not in entry and not (":" in entry and "/" in entry)}
+            entries = {
+                entry: None
+                for entry in entries
+                if "://" in entry or ("[" not in entry and not (":" in entry and "/" in entry))
+            }
         # "*" already covers every host, and urllib reads it that way only while it stands alone
         os.environ[name] = "*" if "*" in entries else ",".join({**entries, host: None})
 

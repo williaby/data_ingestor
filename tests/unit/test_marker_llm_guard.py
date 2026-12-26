@@ -94,6 +94,19 @@ def test_an_empty_list_takes_the_exceptions_of_the_other(monkeypatch: pytest.Mon
     assert os.environ["no_proxy"] == "internal.example.test,127.0.0.1"
 
 
+@pytest.mark.parametrize("name", ["NO_PROXY", "No_Proxy", "no_PROXY"])
+def test_exceptions_held_under_one_name_still_apply(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A list written to no_proxy takes precedence, so it has to carry whatever was excluded before."""
+    monkeypatch.setenv(name, "internal.example.test,http://other.example.test")
+
+    require_local_llm_endpoint(LOCAL)
+
+    with httpx.Client():
+        pass
+    expected = "internal.example.test,http://other.example.test,127.0.0.1"
+    assert os.environ["no_proxy"] == os.environ["NO_PROXY"] == expected
+
+
 def test_proxies_of_the_system_settings_stay_in_use(monkeypatch: pytest.MonkeyPatch) -> None:
     """macOS and Windows settings are ignored once any proxy variable, no_proxy included, is set."""
     system = {"http": "http://proxy.example.test:3128", "https": "http://proxy.example.test:3128"}
