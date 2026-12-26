@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlparse
 
 import fitz  # type: ignore[import-untyped]
 import pytest
@@ -287,7 +288,9 @@ def test_whether_a_proxy_applies(
     for name, value in variables.items():
         monkeypatch.setenv(name, value)
 
-    assert proxy_applies(url) is applies
+    parts = urlparse(url)
+
+    assert proxy_applies(parts.scheme, str(parts.hostname)) is applies
 
 
 def _marker_parse(

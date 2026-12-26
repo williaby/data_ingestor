@@ -11,6 +11,7 @@ from functools import lru_cache
 from itertools import chain
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urlparse
 
 import fitz  # PyMuPDF  # type: ignore[import-untyped]
 
@@ -24,7 +25,12 @@ from data_ingestor.core.models import (
     ElementType,
     ParserResult,
 )
-from data_ingestor.utils.llm_endpoint import is_loopback_url, proxy_applies, require_local_llm_endpoint
+from data_ingestor.utils.llm_endpoint import (
+    is_loopback_host,
+    is_loopback_url,
+    proxy_applies,
+    require_local_llm_endpoint,
+)
 
 # #CRITICAL: Privacy: ONNX Runtime, which Marker loads, reports usage to Microsoft as soon as it is
 # imported. This has to be set before that import; a value the operator chose is kept.
@@ -676,10 +682,15 @@ def _ocr_server_exposure() -> str | None:
     """
     from surya.settings import settings  # type: ignore[import-not-found,unused-ignore]
 
-    url = settings.SURYA_INFERENCE_URL or f"http://{settings.SURYA_INFERENCE_HOST}"
-    if not is_loopback_url(url):
+    url, host = settings.SURYA_INFERENCE_URL, settings.SURYA_INFERENCE_HOST
+    if not (is_loopback_url(url) if url else is_loopback_host(host)):
         return "SURYA_INFERENCE_URL or SURYA_INFERENCE_HOST names another machine"
-    if proxy_applies(url):
+    # Without a URL, Surya starts its own server on that host and speaks plain HTTP to it
+    scheme = "http"
+    if url:
+        parts = urlparse(url)
+        scheme, host = parts.scheme, str(parts.hostname)
+    if proxy_applies(scheme, host):
         return "a proxy setting applies to it (add 127.0.0.1 and localhost to NO_PROXY)"
     return None
 
