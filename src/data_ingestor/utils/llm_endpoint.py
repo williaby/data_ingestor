@@ -1,9 +1,10 @@
 """Guard that keeps document text on the machine when an LLM endpoint is configured."""
 
 import ipaddress
-import os
-import urllib.request
+import ssl
 from urllib.parse import urlparse
+
+import httpx
 
 from data_ingestor.core.exceptions import ConfigurationError
 
@@ -31,52 +32,24 @@ def is_loopback_url(url: str | None) -> bool:
         address = ipaddress.ip_address(host)
     except ValueError:
         return False
-    # An IPv4-mapped address is loopback to some Python releases only, and httpx compares it as written,
-    # so the proxy exception for it can miss
+    # An IPv4-mapped address is loopback to some Python releases only
     return address.is_loopback and getattr(address, "ipv4_mapped", None) is None
 
 
-def _keep_system_proxies() -> None:
-    """Copy the proxies of the system settings (macOS, Windows) into the environment.
+def local_http_client() -> httpx.Client:
+    """A client for a server on this machine: it takes no proxy and follows no redirect.
 
-    Those settings are read only while the environment has no proxy variable at all, so adding
-    ``no_proxy`` alone would switch them off for every client in the process. The system's list of
-    exceptions is not copied, so urllib and requests stop applying it; to keep it, set the proxies and
-    ``NO_PROXY`` in the environment.
-    """
-    if not urllib.request.getproxies_environment():
-        for scheme, url in urllib.request.getproxies().items():
-            if scheme in ("http", "https"):
-                os.environ[f"{scheme}_proxy"] = url
+    HTTP clients send even loopback requests to a proxy named in the environment or the system settings.
 
-
-def _reach_directly(host: str) -> None:
-    """Add ``host`` to this process's proxy exceptions.
-
-    # #CRITICAL: Privacy: HTTP clients send even loopback requests to a proxy named in the environment
+    # #CRITICAL: Privacy: requests to the model carry page text, page images and the API key
     # #VERIFY: tests/unit/test_marker_llm_guard.py::test_a_proxy_in_the_environment_does_not_get_the_requests
     """
-    _keep_system_proxies()
-    # Each list keeps its own entries. An empty or unset one starts from the other, since requests reads that
-    # one then, or from what urllib and httpx read under another spelling of the name. It leaves out the IPv6
-    # ranges and bracketed addresses that break every httpx client, but keeps "scheme://host" entries.
-    spelled_otherwise = urllib.request.getproxies_environment().get("no", "")
-    held = {name: os.environ.get(name) for name in ("no_proxy", "NO_PROXY")}
-    for name, other in (("no_proxy", "NO_PROXY"), ("NO_PROXY", "no_proxy")):
-        value = held[name] or held[other] or spelled_otherwise
-        entries = dict.fromkeys(filter(None, (entry.strip() for entry in value.split(","))))
-        if not held[name]:
-            entries = {
-                entry: None
-                for entry in entries
-                if "://" in entry or ("[" not in entry and not (":" in entry and "/" in entry))
-            }
-        # "*" already covers every host, and urllib reads it that way only while it stands alone
-        os.environ[name] = "*" if "*" in entries else ",".join({**entries, host: None})
+    # Without trust_env httpx no longer reads SSL_CERT_FILE itself; the default context still does
+    return httpx.Client(trust_env=False, follow_redirects=False, verify=ssl.create_default_context())
 
 
 def require_local_llm_endpoint(url: str | None) -> None:
-    """Raise unless ``url`` is a loopback endpoint, and keep requests to it off any proxy.
+    """Raise unless ``url`` is a loopback endpoint.
 
     # #CRITICAL: Privacy: Document text must never leave the machine through an LLM call
     # #VERIFY: Called at startup and again before each LLM converter is built
@@ -91,4 +64,3 @@ def require_local_llm_endpoint(url: str | None) -> None:
             "(localhost, 127.0.0.0/8, ::1) or set MARKER_USE_LLM=false."
         )
         raise ConfigurationError(msg)
-    _reach_directly(str(urlparse(url).hostname))

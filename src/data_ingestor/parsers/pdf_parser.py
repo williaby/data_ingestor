@@ -1072,7 +1072,8 @@ class MarkerParser(BaseParser):
 
         logger.info(f"Configuring LLM enhancement with model: {llm_model}")
         config["use_llm"] = True
-        config["llm_service"] = "marker.services.openai.OpenAIService"
+        # Marker's own service would send loopback requests to a proxy named in the environment
+        config["llm_service"] = "data_ingestor.parsers.local_llm_service.LocalOpenAIService"
         config["openai_api_key"] = self.openrouter_api_key
         config["openai_base_url"] = self.llm_base_url
         config["openai_model"] = llm_model
