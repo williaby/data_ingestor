@@ -395,6 +395,140 @@ def test_stray_header_mark_in_a_data_row_does_not_repeat_that_row() -> None:
     assert sum("bank0" in chunk.content for chunk in chunks) == 1
 
 
+def _sectioned_table_chunks(
+    rows: list[list[str]],
+    cap: int,
+    tokenizer: type[WordTokenizer] = WordTokenizer,
+) -> list[list[str]]:
+    """Chunk a two-column table under its first row and return the lines of each chunk.
+
+    A leading "\u00a7" marks a cell as a row section, "" is no cell, and a row of one string spans both columns.
+    """
+    cells = [
+        TableCell(
+            text=text.removeprefix("\u00a7"),
+            col_span=3 - len(row),
+            start_row_offset_idx=r,
+            end_row_offset_idx=r + 1,
+            start_col_offset_idx=c,
+            end_col_offset_idx=c + 3 - len(row),
+            column_header=r == 0,
+            row_section=text.startswith("\u00a7"),
+        )
+        for r, row in enumerate(rows)
+        for c, text in enumerate(row)
+        if text
+    ]
+    doc = blank_docling(1)
+    heading = doc.add_heading("Schedule", level=1, prov=page_prov(1))
+    data = TableData(num_rows=len(rows), num_cols=2, table_cells=cells)
+    doc.add_table(data=data, parent=heading, prov=page_prov(1))
+    chunks = HybridDocumentChunker(tokenizer(max_tokens=cap)).chunk_document(_document(doc.export_to_dict()))
+    assert len(chunks) > 1
+    assert all(chunk.token_count is not None and chunk.token_count <= cap for chunk in chunks)
+    return [chunk.content.split("\n") for chunk in chunks]
+
+
+def _items(prefix: str, count: int = 8) -> list[list[str]]:
+    return [[f"{prefix}{i}", f"{i}.00"] for i in range(count)]
+
+
+def _labels_above(chunks: list[list[str]], item: str) -> list[str]:
+    """First cells of the rows above ``item``, other than item rows, in the only chunk that holds it."""
+    (lines,) = [lines for lines in chunks if any(line.startswith(f"| {item} |") for line in lines)]
+    body = lines[lines.index("| - | - |") + 1 :]
+    above = body[: next(i for i, line in enumerate(body) if line.startswith(f"| {item} |"))]
+    return [line.split("|")[1].strip() for line in above if not line.endswith(".00 |")]
+
+
+@pytest.mark.parametrize(
+    ("short", "long"),
+    [(["\u00a7Short term", ""], ["\u00a7Long term", ""]), (["\u00a7Short term"], ["\u00a7Long term"])],
+    ids=["label-in-first-column", "across-the-table"],
+)
+def test_split_table_repeats_the_group_row_above_later_rows(short: list[str], long: list[str]) -> None:
+    rows = [["Item", "Amount"], short, *_items("short"), long, *_items("long")]
+
+    chunks = _sectioned_table_chunks(rows, cap=40)
+
+    for prefix, group in (("short", "Short term"), ("long", "Long term")):
+        for item, _ in _items(prefix):
+            assert _labels_above(chunks, item)[-1] == group, item  # and the item is in one chunk only
+
+
+def test_split_table_repeats_a_group_row_together_with_its_subgroup_row() -> None:
+    """The table model gives group rows no level, so a later one replaces those before it."""
+    rows = [["Item", "Amount"], ["\u00a7Property A", ""], ["\u00a7Repairs", ""], *_items("fix-a")]
+    rows += [["\u00a7Power", ""], *_items("power-a"), ["\u00a7Property B", ""], ["\u00a7Repairs", ""], *_items("fix-b")]
+
+    chunks = _sectioned_table_chunks(rows, cap=40)
+
+    expected = {"fix-a": ["Property A", "Repairs"], "power-a": ["Power"], "fix-b": ["Property B", "Repairs"]}
+    for prefix, groups in expected.items():
+        for item, _ in _items(prefix):
+            assert _labels_above(chunks, item)[-len(groups) :] == groups, item
+
+
+@pytest.mark.parametrize(
+    "lone",
+    [
+        ["Long term", ""],
+        ["Long term"],
+        ["", "\u00a7Long term"],
+        ["\u00a7Long term $5", ""],
+        ["\u00a7Long term 1,234", ""],
+    ],
+    ids=["not-marked", "not-marked-across", "not-in-the-first-column", "with-a-currency-sign", "with-an-amount"],
+)
+def test_row_the_model_may_have_missed_as_a_group_ends_the_group_above_it(lone: list[str]) -> None:
+    """Repeating the earlier group would put the later rows under the wrong one."""
+    rows = [["Item", "Amount"], ["\u00a7Short term", ""], *_items("short"), lone, *_items("long")]
+
+    chunks = _sectioned_table_chunks(rows, cap=40)
+
+    later = [lines for lines in chunks if lines[lines.index("| - | - |") + 1].startswith("| long")]
+    assert later
+    assert not any("Short term" in line for lines in later for line in lines)
+    assert sum("Long term" in line for lines in chunks for line in lines) == 1  # nor is this row repeated
+
+
+def test_marked_row_with_a_value_beside_its_label_is_not_repeated() -> None:
+    """The model can mark a totals row as a group row; repeated, its value would be read twice."""
+    rows = [["Item", "Amount"], ["\u00a7Subtotal", "\u00a799"], *_items("short")]
+
+    chunks = _sectioned_table_chunks(rows, cap=40)
+
+    assert sum("Subtotal" in line for lines in chunks for line in lines) == 1
+
+
+def test_group_row_that_leaves_no_room_for_a_row_is_not_repeated() -> None:
+    label = " ".join(f"word{i}" for i in range(16))
+    rows = [["Item", "Amount"], [f"\u00a7{label}", ""], *_items("short")]
+
+    chunks = _sectioned_table_chunks(rows, cap=32)  # asserts the cap
+
+    assert sum(label in line for lines in chunks for line in lines) == 1
+    lines = [line for lines in chunks for line in lines]
+    assert all(lines.count(f"| {item} | {amount} |") == 1 for item, amount in _items("short"))
+
+
+class _NewlineTokenizer(WordTokenizer):
+    """Counts each line break as a token, as some tokenizers do."""
+
+    def count_tokens(self, text: str) -> int:
+        return super().count_tokens(text) + text.count("\n")
+
+
+def test_room_for_group_rows_never_makes_a_table_split_by_columns() -> None:
+    """docling-core counts a row with its line break, and splits by columns if that is over its budget."""
+    rows = [["Item", "Amount"], ["\u00a7Short term", ""], *_items("short"), ["\u00a7Long term", ""], *_items("long")]
+
+    for cap in range(24, 40):
+        lines = [line for chunk in _sectioned_table_chunks(rows, cap, _NewlineTokenizer) for line in chunk]
+
+        assert all(lines.count(f"| {item} | {amount} |") == 1 for item, amount in _items("short") + _items("long")), cap
+
+
 @pytest.mark.parametrize(
     "note",
     ["| Account total 55", "| note | detail | extra |", "| note | detail |"],

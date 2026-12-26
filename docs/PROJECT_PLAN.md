@@ -41,8 +41,9 @@ this role and are not on the Chunk path. Whether they stay is not decided here.
 - Converts the file with docling-serve's async API, with OCR requested. A conversion reported as partial or failed
   is refused and nothing is written.
 - Splits along the document structure under a token cap: `chunk_max_tokens` (512), counted with the Hugging Face
-  tokenizer named by `chunk_tokenizer` (`Qwen/Qwen3-Embedding-0.6B`). A table that is split repeats its header row.
-  Where one row is too long for the cap, each value is written with its row and column names instead.
+  tokenizer named by `chunk_tokenizer` (`Qwen/Qwen3-Embedding-0.6B`). A table that is split repeats its header row,
+  and a later part also repeats the group row (a year, "Long-term") above its first row, where the table model marked
+  one. Where one row is too long for the cap, each value is written with its row and column names instead.
 - Lists the values filled into a PDF's form fields after the converted text, under a heading for each page.
 - Gives each chunk a page range, a heading path, a cl100k_base token count and the document's labels.
 - Checks the set against the contract model, then writes it atomically.
@@ -104,7 +105,13 @@ this role and are not on the Chunk path. Whether they stay is not decided here.
 
 ### Quality
 
-- When a table is split, a group subheading row inside it is not repeated in the later parts.
+- A split table repeats a group row only if the table model marked it, it is alone in its row and in the first
+  column, it holds no amount, and it leaves room for the rows. It is not repeated where a table is written one value
+  per line. Any other row with a single text ends the group, so no group row is repeated after it until the next
+  marked one.
+- A later group row replaces the earlier ones, so a later subgroup is repeated without its parent group. A group row
+  that the model did not mark and read as two or more texts does not end the group above it, so a later part can show
+  the wrong group.
 - There is no reference (golden) set for the chunker, so a change in chunk quality cannot be measured.
 - `chunk_tokenizer_revision` is unset by default, so a new tokenizer release can move chunk boundaries.
 
@@ -144,8 +151,8 @@ this role and are not on the Chunk path. Whether they stay is not decided here.
 4. **Read `DoclingDOM.json`, after the gaps in section 6 are agreed.** It is the specified input of this stage.
 5. **Write `{trace_id}/04-chunks/RAGChunkSet.json`.** Applications that follow the contract look there. Upstream
    plans Google Cloud Storage for it.
-6. **Build a made-up golden set for the chunker, then repeat table subheadings.** Without it, a change to the
-   chunker or to docling-core cannot be judged.
+6. **Build a made-up golden set for the chunker.** Without it, a change to the chunker or to docling-core cannot be
+   judged.
 7. **Pin `chunk_tokenizer_revision`.** This stops silent changes to chunk boundaries.
 8. **Bring pull request 71 (pipeline overview page) up to date before merging it.** Parts of it describe code that
    has changed, and it edits some of the same documents.

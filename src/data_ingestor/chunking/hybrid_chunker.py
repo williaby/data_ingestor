@@ -11,6 +11,7 @@ Importing this module loads docling-core and transformers, which takes seconds.
 """
 
 import logging
+import re
 import warnings
 from itertools import pairwise
 from typing import Any, Self, cast
@@ -48,6 +49,7 @@ from docling_core.types.doc import (
     NodeItem,
     SectionHeaderItem,
     TableCell,
+    TableData,
     TableItem,
     TextItem,
     TitleItem,
@@ -94,6 +96,8 @@ _WORD_BULLETS = {
 
 _MAX_RESPLIT_ATTEMPTS = 3
 _MAX_ROWS_ABOVE_HEADER = 2  # title rows above the first marked row that are taken into the header
+# A currency sign before a digit, or digits after a decimal point or thousands separator
+_AMOUNT_RE = re.compile(r"[$\u00a3\u00a5\u20ac]\s?\d|\d[.,]\d\d")
 # docling-core warns with this text when headings or captions outlast the token budget.
 # The warning also quotes the chunk text, so it is recorded and logged without the text.
 _HEADINGS_DROPPED_MARKER = "Headers and captions for this chunk are longer"
@@ -255,6 +259,60 @@ def _labelled_cells(before: list[str], header: str, data: list[str], after: list
     return [(prefix, value) for prefix, value in lines if value.strip()]
 
 
+# #CRITICAL: Data Integrity: the row section flags come from a model. A repeated row must hold no value, and
+# rows must never be put under another group than the one above them
+# #VERIFY: tests/unit/test_hybrid_chunker.py::test_marked_row_with_a_value_beside_its_label_is_not_repeated and
+# ::test_row_the_model_may_have_missed_as_a_group_ends_the_group_above_it
+def _heads_group(cell: TableCell, text: str) -> bool:
+    """Whether a cell that is alone in its row names a group of the rows under it."""
+    return (
+        cell.row_section
+        and not cell.column_header
+        and cell.row_span == 1
+        and cell.start_col_offset_idx == 0
+        and not _AMOUNT_RE.search(text)
+    )
+
+
+def _group_rows(table: TableData, rows: list[str]) -> list[list[str]]:
+    """For each data row of a table, the group rows ("2023") that a part starting at that row must repeat.
+
+    Group rows with nothing between them are kept together, as a group and its subgroup. The table model
+    gives them no level, so a later group row replaces them all. Any other row with a single text may be a
+    group row that the model did not mark, so it ends the group.
+    """
+    grid = table.grid
+    group: list[str] = []
+    above: list[list[str]] = []
+    after_group_row = False
+    for line, cells in zip(rows, grid[len(grid) - len(rows) :], strict=False):
+        filled = {
+            (cell.start_row_offset_idx, cell.start_col_offset_idx): (cell, text)
+            for cell, text in zip(cells, _cells(line), strict=False)
+            if text
+        }
+        alone = next(iter(filled.values())) if len(filled) == 1 else None
+        is_group_row = alone is not None and table.num_cols > 1 and _heads_group(*alone)
+        if alone and not (is_group_row and after_group_row):
+            group = []
+        above.append(group)
+        if is_group_row:
+            group = [*group, line]
+        after_group_row = is_group_row
+    return above
+
+
+def _repeat_group_rows(parts: list[str], separator: str, groups: list[list[str]]) -> list[str]:
+    """Write above the first row of each part of a split table the group rows that head it."""
+    result: list[str] = []
+    row = 0
+    for part in parts:
+        head, mark, body = part.partition(f"\n{separator}\n")
+        result.append(head + mark + "".join(f"{line}\n" for line in groups[row]) + body)
+        row += len(body.rstrip("\n").split("\n"))
+    return result
+
+
 class _ItemSerializer:
     """A document serializer for one item at a time, which also gives a caption or footnote its text.
 
@@ -327,7 +385,15 @@ class _LosslessChunker(HybridChunker):
             # docling-core takes every line after the header for a row, so it would split the table by columns
             # (keeping only the first) to fit a long footnote. It gets the table alone.
             table = doc_chunk.model_copy(update={"text": "\n".join([*before, header, separator, *rows])})
-            return self._with_notes(super().segment(table, available_length, doc_serializer), after, available_length)
+            # Group rows are repeated only where every row still fits beside the header and the longest of them
+            groups = _group_rows(items[0].data, rows)
+            longest = max(self.tokenizer.count_tokens("".join(f"{line}\n" for line in group)) for group in groups)
+            room = available_length - longest
+            # Counted with the newline, as docling-core does: over the budget it would split the table by columns
+            if any(self.tokenizer.count_tokens(f"{prefix}{row}\n") > room for row in rows):
+                groups, room = [[]] * len(rows), available_length
+            parts = _repeat_group_rows(super().segment(table, room, doc_serializer), separator, groups)
+            return self._with_notes(parts, after, available_length)
 
         pieces: list[str] = []
         for labels, value in _labelled_cells(before, header, rows, after):
