@@ -333,11 +333,12 @@ Benchmarking (benchmarking/)
   `chunk --from-llc-manager` (`pipeline/documents_sync.py`, client in `sources/documents_api.py`) lists
   documents from the document store's HTTP API (`DATA_INGESTOR_LLC_MANAGER_URL`, key from
   `DATA_INGESTOR_LLC_MANAGER_API_KEY` or `_API_KEY_FILE`), downloads each file to a private temp
-  directory, and chunks it. `--updated-since` limits the document listing only (and the service stamps
-  `updated_at` when a transaction starts, so the next mark must overlap: the run prints "Next
-  --updated-since", 5 minutes before the newest `updated_at` listed or the oldest failed one. When nothing was
-  listed or a failed document's time is unknown, the mark is not moved past the caller's own value, and is `none`
-  if the caller gave none): every run also lists
+  directory, and chunks it. On SIGTERM or SIGHUP a `chunk` run deletes the directory and any part-written
+  chunk set, then ends (`utils/stop_signals.py`); SIGKILL or a power loss leaves them (`chunk-*` under `TMPDIR`).
+  `--updated-since` limits the document listing only (and the service stamps `updated_at` when a transaction
+  starts, so the next mark must overlap: the run prints "Next --updated-since", 5 minutes before the newest
+  `updated_at` listed or the oldest failed one. When nothing was listed or a failed document's time is unknown,
+  the mark is not moved past the caller's own value, and is `none` if the caller gave none): every run also lists
   the whole Tax Returns category and reconciles consent for each, and consent is re-read from the
   current record before conversion and again before the write. It exits 1 if any document failed (one
   that can never be chunked is reported as unsupported instead, and its stored set keeps its text only
@@ -399,7 +400,7 @@ src/data_ingestor/
 │   ├── base.py       # BaseParser, BaseChunker
 │   ├── config.py     # Settings (Pydantic)
 │   └── exceptions.py
-├── utils/            # Format detection, LLM endpoint guard, rate limiter, PDF form values
+├── utils/            # Format detection, LLM endpoint guard, rate limiter, PDF form values, stop signals
 └── cli/              # CLI interface
     └── main.py
 

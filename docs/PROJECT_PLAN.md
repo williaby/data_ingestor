@@ -96,6 +96,8 @@ this role and are not on the Chunk path. Whether they stay is not decided here.
 - Tax returns are recognised only by category and document type. A mislabelled return is handled as an ordinary
   document.
 - The directory lock works on one host. A directory shared by several hosts needs a single scheduler.
+- A `chunk --from-llc-manager` run ended by SIGKILL or a power loss can leave a downloaded original in a `chunk-*`
+  directory under `TMPDIR`. Nothing removes it later.
 
 ### Quality
 
