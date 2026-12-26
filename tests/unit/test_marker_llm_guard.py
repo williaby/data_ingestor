@@ -293,6 +293,14 @@ def test_whether_a_proxy_applies(
     assert proxy_applies(parts.scheme, str(parts.hostname)) is applies
 
 
+class _SpawnError(RuntimeError):
+    """Stands in for Surya's SpawnError."""
+
+
+_SpawnError.__name__ = "SpawnError"
+_SERVER_MODEL = object()
+
+
 def _marker_parse(
     monkeypatch: pytest.MonkeyPatch,
     folder: Path,
@@ -301,14 +309,17 @@ def _marker_parse(
     *,
     device: str = "cuda",
     llm: str = "off",
-) -> tuple[list[dict[str, object]], ParserResult]:
+) -> tuple[list[object], ParserResult]:
     """Parse a made-up PDF on stand-ins for Marker and Surya.
 
-    Returns every configuration Marker was given, and the result. ``llm`` is "off", "on" or "failing".
+    Returns the OCR model each converter was given, and the result. ``llm`` is "off", "on" or "failing".
     """
     names = ("marker", "marker.config", "marker.config.parser", "marker.converters", "marker.converters.pdf")
-    modules = {name: MagicMock() for name in (*names, "marker.models", "marker.settings", "surya", "surya.settings")}
+    surya = ("surya", "surya.settings", "surya.inference", "surya.inference.backends", "surya.inference.backends.spawn")
+    modules = {name: MagicMock() for name in (*names, "marker.models", "marker.settings", *surya)}
     modules["marker.settings"].settings.TORCH_DEVICE_MODEL = device
+    modules["marker.models"].create_model_dict.return_value = {"recognition_model": _SERVER_MODEL}
+    modules["surya.inference.backends.spawn"].SpawnError = _SpawnError
     modules["surya.settings"].settings = SimpleNamespace(
         SURYA_INFERENCE_URL=server_url,
         SURYA_INFERENCE_HOST=server_host,
@@ -334,8 +345,7 @@ def _marker_parse(
     result = parser.parse(Document(source_path=str(folder / "made-up.pdf"), format=DocumentFormat.PDF))
 
     assert result.success, result.error_message
-    calls = modules["marker.config.parser"].ConfigParser.call_args_list
-    return [dict(call.args[0]) for call in calls], result
+    return [call.kwargs["artifact_dict"]["recognition_model"] for call in converter.call_args_list], result
 
 
 @pytest.mark.parametrize(("llm", "conversions"), [("off", 1), ("on", 1), ("failing", 3)])
@@ -345,6 +355,10 @@ def _marker_parse(
         ({"HTTP_PROXY": PROXY}, None, "127.0.0.1"),
         ({}, "http://gpu-box.example.test:8000/v1", "127.0.0.1"),
         ({}, None, "gpu-box.example.test"),
+        ({"HTTP_PROXY": PROXY}, "http://127.0.0.1:8000/v1", "127.0.0.1"),
+        ({"HTTPS_PROXY": PROXY}, "https://127.0.0.1:8000/v1", "127.0.0.1"),
+        # The address in the URL counts, not the host setting
+        ({"HTTP_PROXY": PROXY, "NO_PROXY": "127.0.0.1"}, "http://localhost:8000/v1", "127.0.0.1"),
     ],
 )
 def test_an_exposed_ocr_server_is_not_used(
@@ -356,14 +370,19 @@ def test_an_exposed_ocr_server_is_not_used(
     llm: str,
     conversions: int,
 ) -> None:
-    """In "balanced" mode Marker posts page images to Surya's server, unless told to read them itself."""
+    """In "balanced" mode Marker posts page images to Surya's server through its OCR model."""
     for name, value in variables.items():
         monkeypatch.setenv(name, value)
 
-    configs, result = _marker_parse(monkeypatch, tmp_path, server_url, server_host, llm=llm)
+    models, result = _marker_parse(monkeypatch, tmp_path, server_url, server_host, llm=llm)
 
     # With the LLM failing: both models, then the run without it
-    assert [config.get("ocr_backend") for config in configs] == ["indra"] * conversions
+    assert len(models) == conversions
+    for model in models:
+        assert model is not _SERVER_MODEL
+        # Marker reads in-process when a call raises this
+        with pytest.raises(_SpawnError, match="SURYA_INFERENCE|proxy"):
+            model(images=[], full_page=True)  # type: ignore[operator]
     assert [w for w in result.warnings if w.startswith("Marker's OCR server was not used")]
 
 
@@ -371,9 +390,9 @@ def test_without_a_cuda_gpu_there_is_nothing_to_report(monkeypatch: pytest.Monke
     """Marker would not have used the server, so a proxy setting changes nothing there."""
     monkeypatch.setenv("HTTP_PROXY", PROXY)
 
-    configs, result = _marker_parse(monkeypatch, tmp_path, None, "127.0.0.1", device="cpu")
+    models, result = _marker_parse(monkeypatch, tmp_path, None, "127.0.0.1", device="cpu")
 
-    assert configs[0]["ocr_backend"] == "indra"
+    assert models[0] is not _SERVER_MODEL
     assert not [w for w in result.warnings if "OCR server" in w]
 
 
@@ -394,10 +413,9 @@ def test_a_private_ocr_server_stays_in_use(
     for name, value in variables.items():
         monkeypatch.setenv(name, value)
 
-    configs, result = _marker_parse(monkeypatch, tmp_path, server_url, "127.0.0.1")
+    models, result = _marker_parse(monkeypatch, tmp_path, server_url, "127.0.0.1")
 
-    assert "ocr_backend" not in configs[0]
-    assert "mode" not in configs[0]
+    assert models == [_SERVER_MODEL]
     assert not [w for w in result.warnings if "OCR server" in w]
 
 

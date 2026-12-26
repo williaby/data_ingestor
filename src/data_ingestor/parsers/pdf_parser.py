@@ -695,6 +695,23 @@ def _ocr_server_exposure() -> str | None:
     return None
 
 
+class _UnavailableOcrModel:
+    """Stands in for Marker's OCR model, which sends page images to a server.
+
+    Every call raises Surya's SpawnError. Marker takes that to mean its server could not start, and reads
+    with its in-process OCR instead, so nothing is sent.
+    """
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        self.disable_tqdm = False  # Marker sets this before each call
+
+    def __call__(self, *_args: Any, **_kwargs: Any) -> Any:
+        from surya.inference.backends.spawn import SpawnError  # type: ignore[import-not-found,unused-ignore]
+
+        raise SpawnError(self.reason)
+
+
 class MarkerParser(BaseParser):
     """PDF parser using Marker for advanced extraction with tables and formulas.
 
@@ -853,6 +870,20 @@ class MarkerParser(BaseParser):
 
             model_dict = create_model_dict(device=device, dtype=dtype_str)
 
+            # #CRITICAL: Privacy: page images must not go to a proxy or another machine. When they could,
+            # Marker gets an OCR model that cannot send them, and reads them as it does when its server cannot
+            # start. (Its "indra" backend leaves pages with a bad text layer unread, and its "fast" mode
+            # crashes on a blank page.)
+            # #VERIFY: tests/unit/test_marker_llm_guard.py::test_an_exposed_ocr_server_is_not_used
+            server_notice = None
+            exposure = _ocr_server_exposure()
+            if exposure:
+                model_dict["recognition_model"] = _UnavailableOcrModel(exposure)
+                # Only "balanced" mode, Marker's default with a CUDA GPU, would have used the server
+                if marker_settings.TORCH_DEVICE_MODEL == "cuda":
+                    server_notice = f"Marker's OCR server was not used, because {exposure}"
+                    logger.warning(server_notice)
+
             # Create converter with default config
             # #ASSUME: Marker Configuration: Default configuration suitable for most PDFs
             # #VERIFY: May need custom config for specific document types
@@ -867,18 +898,6 @@ class MarkerParser(BaseParser):
             # #VERIFY: Monitor processing time and quality improvements
             config["paginate_output"] = True  # Add page separators for page tracking
             config["force_ocr"] = False  # Disabled: Too slow for real-world PDFs (was causing 20+ min hangs)
-            # #CRITICAL: Privacy: page images must not go to a proxy or another machine. With the "indra"
-            # backend Marker reads every page inside this process and never calls its OCR server. (Its "fast"
-            # mode does the same, but crashes on a blank page.)
-            # #VERIFY: tests/unit/test_marker_llm_guard.py::test_an_exposed_ocr_server_is_not_used
-            server_notice = None
-            exposure = _ocr_server_exposure()
-            if exposure:
-                config["ocr_backend"] = "indra"
-                # Only "balanced" mode, Marker's default with a CUDA GPU, would have used the server
-                if marker_settings.TORCH_DEVICE_MODEL == "cuda":
-                    server_notice = f"Marker's OCR server was not used, because {exposure}"
-                    logger.warning(server_notice)
             # #CRITICAL: Confidentiality: Marker's "debug" option is not a log level. It writes every page
             # as an image, plus the extracted text, next to the installed package, so it must stay off.
             # #VERIFY: tests/test_pdf_parsers.py::TestMarkerParser::test_debug_dumps_stay_off
