@@ -5,8 +5,9 @@
 
 Each was found on a made-up page: a minus sign or other hyphen ending a line was deleted and the next line
 joined on; a ticked box, filled dot, dagger or ">" starting a line became a list dash; a footnote number in a
-table cell was joined to the amount; a cell covered by a merged one took the value beside it instead; and a
-rotated page with a crop box lost visible text and showed cropped-away text.
+table cell was joined to the amount; a cell covered by a merged one took the value beside it instead; a
+rotated page with a crop box lost visible text and showed cropped-away text; and a space appeared inside a word
+or amount set in two sizes or styles, as small capitals and small cents are.
 """
 
 import html
@@ -21,6 +22,10 @@ from pymupdf import table
 
 # A private-use character that no PDF font is expected to map to. It keeps the library from removing a hyphen
 HYPHEN_MARK = "\U0010fff0"
+# Another, before a span that touches the one before it but is written in other markup
+_JOIN_MARK = "\U0010fff1"
+# The space pymupdf4llm writes before such a span, ahead of the markup that opens it
+_SPACE_BEFORE_JOIN = re.compile(r" ([*_`~\[]*)" + _JOIN_MARK)
 
 # Only characters that are bullets and nothing else. Boxes and dots can be a form's answer, ">" a threshold,
 # and a dagger or pilcrow a reference, so they stay as they are
@@ -47,6 +52,7 @@ def apply() -> None:
     def get_raw_lines(*args: Any, **kwargs: Any) -> Any:
         lines = read_lines(*args, **kwargs)
         _protect_hyphens(lines)
+        _join_touching(lines)
         return lines
 
     def bracketed_cells(textpage: Any, cell: Any, markdown: bool = False) -> Any:
@@ -147,6 +153,69 @@ def _protect_hyphens(lines: list[Any]) -> None:
         if all(two.isalpha() and two.isupper() for two in (text[-3:-1], following[:2])):
             continue
         spans[-1]["text"] = spans[-1]["text"].rstrip() + HYPHEN_MARK
+
+
+def _join_touching(lines: list[Any]) -> None:
+    """Keep the pieces of one word or amount together.
+
+    pymupdf4llm joins touching spans only if their sizes and styles are equal, and puts a space between all others:
+    "D EFENDANT" for small capitals, "$1,234 .56" for small cents. Spans written in the same markup become one span;
+    the others are marked, for ``without_marks`` to take the space out.
+    """
+    for _, spans in lines:
+        for place in range(len(spans) - 1, 0, -1):
+            left, right = spans[place - 1], spans[place]
+            if not _touch(left, right):
+                continue
+            if _markup(left) == _markup(right):
+                left["text"] += right["text"]
+                left["bbox"] |= right["bbox"]
+                left["size"] = max(left["size"], right["size"])  # the larger one decides what is a heading
+                del spans[place]
+            else:
+                right["text"] = _JOIN_MARK + right["text"]
+
+
+def _touch(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """Whether two neighbouring spans are one run of text on the page, with no space between them.
+
+    # #CRITICAL: Data Integrity: joining what the page shows apart makes a wrong value
+    # #VERIFY: tests/test_pdf_parsers.py::TestPyMuPDF4LLMSaysWhatThePageSays
+
+    Only pieces MuPDF read as one line are joined: a form entry added after the page's text is usually in another.
+    Raised and lowered text is not on the baseline. Two digits are joined only if set alike, so that "$500" and a
+    small note "1" do not read as "$5001".
+    """
+    before, after = left["text"][-1:], right["text"][:1]
+    size = min(left["size"], right["size"])
+    alike = left["font"] == right["font"] and abs(left["size"] - right["size"]) <= 0.01 * size
+    return bool(
+        (left["block"], left["line"]) == (right["block"], right["line"])
+        and not (left["flags"] | right["flags"]) & pymupdf.TEXT_FONT_SUPERSCRIPT
+        and abs(right["origin"][1] - left["origin"][1]) <= 0.05 * size
+        and abs(right["bbox"].x0 - left["bbox"].x1) <= 0.1 * size  # the gap the library itself allows
+        and not (before.isspace() or after.isspace())
+        and (alike or not (before.isdigit() and after.isdigit()))
+        and not (left["char_flags"] ^ right["char_flags"]) & pymupdf.mupdf.FZ_STEXT_STRIKEOUT
+        and left["color"] == right["color"]  # white text stays apart from what is shown
+        and left["text"] not in _BULLETS,  # its dash would join the item: "-500" reads as a negative amount
+    )
+
+
+def _markup(span: dict[str, Any]) -> tuple[bool, ...]:
+    """What pymupdf4llm wraps a span in: monospace, bold, italic and strikeout."""
+    flags, char_flags = span["flags"], span["char_flags"]
+    return (
+        bool(flags & pymupdf.TEXT_FONT_MONOSPACED),
+        bool(flags & pymupdf.TEXT_FONT_BOLD or char_flags & pymupdf.mupdf.FZ_STEXT_BOLD),
+        bool(flags & pymupdf.TEXT_FONT_ITALIC),
+        bool(char_flags & pymupdf.mupdf.FZ_STEXT_STRIKEOUT),
+    )
+
+
+def without_marks(markdown: str) -> str:
+    """The Markdown of a page without the marks put into its lines, and without the spaces they mark."""
+    return _SPACE_BEFORE_JOIN.sub(r"\1", markdown).replace(_JOIN_MARK, "").replace(HYPHEN_MARK, "")
 
 
 def note_start(text: str) -> int:

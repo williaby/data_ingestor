@@ -1939,6 +1939,29 @@ def _write_ruled_table(path: Path, *, merged: bool) -> None:
     pdf.close()
 
 
+def _write_runs(path: Path, lines: list[list[tuple]], strike: str = "") -> None:
+    """One page of lines, each made of pieces set end to end: (text, font, size, rise, gap, colour).
+
+    The last three default to 0, 0 and black. A line is drawn through the piece that reads ``strike``.
+    """
+    pdf = fitz.open()
+    page = pdf.new_page()
+    for number, pieces in enumerate(lines):
+        x = 72.0
+        for piece in pieces:
+            text, font, size, rise, gap, colour = (*piece, 0, 0, (0, 0, 0))[:6]
+            face = fitz.Font(font)
+            writer = fitz.TextWriter(page.rect, color=colour)
+            end = x + gap + face.text_length(text, fontsize=size)
+            writer.append((x + gap, 100 + 40 * number - rise), text, font=face, fontsize=size)
+            writer.write_text(page)
+            if text == strike:  # short of the end, so that the next piece is not read as struck too
+                page.draw_line((x + gap, 96 + 40 * number), (end - 1, 96 + 40 * number))
+            x = end
+    pdf.save(path)
+    pdf.close()
+
+
 def _parsed_text(path: Path, parser: BaseParser | None = None) -> str:
     result = (parser or PyMuPDF4LLMParser()).parse(Document(source_path=str(path), format=DocumentFormat.PDF))
     assert result.success is True, result.error_message
@@ -2188,6 +2211,109 @@ class TestPyMuPDF4LLMSaysWhatThePageSays:
         text = _parsed_text(path, parser())
 
         assert "April 15th[3]" in text, text
+
+    def test_a_word_or_amount_in_two_sizes_or_styles_is_not_spaced(self, tmp_path: Path) -> None:
+        lines = [
+            [("The D", "tiro", 11), ("EFENDANT", "tiro", 8.5), (" moves.", "tiro", 11)],  # small capitals
+            [("Re: ", "tiro", 11), ("M", "tibo", 11), ("EMORANDUM", "tibo", 8.5), (" filed.", "tiro", 11)],
+            [("Total due $1,234", "helv", 11), (".56", "helv", 8), (" today.", "helv", 11)],  # small cents
+            [("A ", "helv", 11), ("non", "hebo", 11), ("refundable deposit.", "helv", 11)],
+            [("Id", "tiit", 11), (". at 5; (", "tiro", 11), ("see", "tiit", 11), (") too.", "tiro", 11)],
+            # sizes a fraction apart, as some tools rewrite a page
+            [("Tax year 20", "helv", 9.86), ("16 is open.", "helv", 9.89)],
+            [("FEE $1,234", "cour", 11), (".56", "cour", 8)],  # a line written as code
+        ]
+        _write_runs(tmp_path / "runs.pdf", lines)
+
+        result = PyMuPDF4LLMParser().parse(
+            Document(source_path=str(tmp_path / "runs.pdf"), format=DocumentFormat.PDF),
+        )
+
+        text = "\n".join(element.content for element in result.elements)
+        for expected in (
+            "The DEFENDANT moves.",
+            "Re: **MEMORANDUM** filed.",
+            "Total due $1,234.56 today.",
+            "A **non**refundable deposit.",
+            "_Id_. at 5; (_see_) too.",
+            "Tax year 2016 is open.",
+            "FEE $1,234.56",
+        ):
+            assert expected in text, text
+        assert not any("\U0010fff0" <= char <= "\U0010ffff" for char in text + result.raw_content)
+
+    @pytest.mark.parametrize(
+        ("pieces", "kept"),
+        [
+            ([("The fee is $500", "helv", 11), ("1", "helv", 6, 4.5)], "$500 [1]"),
+            ([("Pay $500", "helv", 11), ("1", "helv", 6)], "$500 1"),
+            ([("Line 4", "tiro", 11), ("500", "china-s", 11)], "Line 4 500"),
+            ([("Signed by ", "hebo", 11), ("Jane Roe", "helv", 11)], "**Signed by** Jane Roe"),
+            ([("Non", "hebo", 11), ("refundable", "helv", 11, 0, 1.3)], "**Non** refundable"),
+            ([("Non", "hebo", 11), ("refundable", "helv", 11, 0, -3)], "**Non** refundable"),
+            ([("Area x", "helv", 11), ("n", "helv", 7, -2.5)], "Area x n"),
+            ([("Due", "helv", 11), ("1", "helv", 6, 4.5), ("a", "hebo", 6, 4.5)], "[1] **[a]**"),
+            ([("Paid", "helv", 11), ("nothing", "hebo", 11, 0, 0, (1, 1, 1))], "Paid **nothing**"),
+            ([("old", "helv", 11), ("new", "helv", 11)], "~~old~~ new"),
+            ([("\u2022", "china-s", 11), ("500", "hebo", 11), (" shares", "helv", 11)], "- **500** shares"),
+        ],
+        ids=[
+            "footnote-mark",
+            "small-number-on-the-line",
+            "numbers-in-two-typefaces",
+            "space-before-a-new-style",
+            "narrow-gap",
+            "overprint",
+            "subscript",
+            "two-marks",
+            "white-text",
+            "struck-and-live",
+            "bullet",
+        ],
+    )
+    def test_what_a_page_shows_apart_stays_apart(self, tmp_path: Path, pieces: list[tuple], kept: str) -> None:
+        _write_runs(tmp_path / "apart.pdf", [pieces], strike="old")
+
+        text = _parsed_text(tmp_path / "apart.pdf")
+
+        assert kept in text, text
+
+    def test_text_added_after_the_page_is_not_joined_to_the_label_it_touches(self, tmp_path: Path) -> None:
+        pdf = fitz.open()
+        page = pdf.new_page()
+        page.insert_text((72, 100), "Total", fontsize=10)
+        page.insert_text((300, 100), "as filed and then amended", fontsize=10)
+        page.insert_text((72, 200), "Signed by the filer", fontsize=10)
+        # an entry stamped onto the form later, in another typeface, starting where the label ends
+        page.insert_text((72 + fitz.get_text_length("Total", fontsize=10), 100), "500", fontsize=10, fontname="tiro")
+        pdf.save(tmp_path / "stamped.pdf")
+        pdf.close()
+
+        assert "Total 500" in _parsed_text(tmp_path / "stamped.pdf")
+
+    @pytest.mark.parametrize(
+        ("pieces", "heading"),
+        [
+            ([("O", "tiro", 18), ("RDER", "tiro", 14)], "ORDER"),
+            ([("(", "tiro", 11), ("Order)", "tiro", 18)], "(Order)"),
+        ],
+        ids=["small-capitals", "small-piece-first"],
+    )
+    def test_a_heading_in_two_sizes_stays_a_heading(
+        self,
+        tmp_path: Path,
+        pieces: list[tuple],
+        heading: str,
+    ) -> None:
+        body = [[("The motion to dismiss the petition is denied for the reasons stated.", "tiro", 11)]] * 3
+        _write_runs(tmp_path / "heading.pdf", [pieces, *body])
+
+        result = PyMuPDF4LLMParser().parse(
+            Document(source_path=str(tmp_path / "heading.pdf"), format=DocumentFormat.PDF),
+        )
+
+        headings = [element.content for element in result.elements if element.element_type == ElementType.TITLE]
+        assert headings == [heading], result.raw_content
 
     def test_a_damaged_page_does_not_stop_the_file_being_read(self, tmp_path: Path) -> None:
         pdf = fitz.open()
