@@ -222,7 +222,12 @@ def _touch(left: dict[str, Any], right: dict[str, Any], run: str) -> bool:
     """
     before, after = left["text"][-1:], right["text"][:1]
     size = min(left["size"], right["size"])
-    alike = left["font"] == right["font"] and abs(left["size"] - right["size"]) <= 0.01 * size
+    # Set alike: font, size and how the glyphs are drawn (fake bold and outlines keep the first two)
+    alike = (
+        left["font"] == right["font"]
+        and abs(left["size"] - right["size"]) <= 0.01 * size
+        and left["char_flags"] == right["char_flags"]
+    )
     return bool(
         (left["block"], left["line"]) == (right["block"], right["line"])
         and not (left["flags"] | right["flags"]) & pymupdf.TEXT_FONT_SUPERSCRIPT

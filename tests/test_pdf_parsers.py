@@ -2030,6 +2030,25 @@ class TestPyMuPDF4LLMSaysWhatThePageSays:
 
         assert spans[1]["text"] == right
 
+    @pytest.mark.parametrize(("render_mode", "offsets"), [(2, (0,)), (0, (0, 0.2))], ids=["outlined", "overprinted"])
+    def test_a_note_number_drawn_heavier_is_not_closed_up(
+        self,
+        tmp_path: Path,
+        render_mode: int,
+        offsets: tuple[float, ...],
+    ) -> None:
+        """It has the amount's font and size, so only how it is drawn sets it apart."""
+        pdf = fitz.open()
+        page = pdf.new_page()
+        page.insert_text((72, 100), "Total $500", fontsize=11)
+        x = 72 + fitz.get_text_length("Total $500", fontsize=11)
+        for offset in offsets:
+            page.insert_text((x + offset, 100), "1", fontsize=11, render_mode=render_mode)
+        pdf.save(tmp_path / "note.pdf")
+        pdf.close()
+
+        assert "$500 1" in _parsed_text(tmp_path / "note.pdf").replace("*", "")
+
     def test_two_linked_pieces_that_touch_keep_both_links(self, tmp_path: Path) -> None:
         pdf = fitz.open()
         page = pdf.new_page()
