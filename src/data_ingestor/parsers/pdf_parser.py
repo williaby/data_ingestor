@@ -8,7 +8,7 @@ import unicodedata
 from collections import Counter
 from contextlib import closing
 from functools import lru_cache
-from itertools import chain
+from itertools import chain, groupby
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlparse
@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 import fitz  # PyMuPDF  # type: ignore[import-untyped]
 
 from data_ingestor.core.base import BaseParser
-from data_ingestor.core.exceptions import ParserError
+from data_ingestor.core.exceptions import ConversionError, ParserError
 from data_ingestor.core.models import (
     Document,
     DocumentElement,
@@ -31,6 +31,7 @@ from data_ingestor.utils.llm_endpoint import (
     proxy_applies,
     require_local_llm_endpoint,
 )
+from data_ingestor.utils.pdf_forms import read_form_values
 
 # #CRITICAL: Privacy: ONNX Runtime, which Marker loads, reports usage to Microsoft as soon as it is
 # imported. This has to be set before that import; a value the operator chose is kept.
@@ -425,6 +426,7 @@ class PyMuPDFParser(BaseParser):
                             warnings.append(f"Page {page_num + 1} contains {len(image_list)} images (not extracted)")
 
                 _report_gaps(pdf_doc, elements, metadata, warnings)
+            _add_form_values(Path(document.source_path), elements, metadata, warnings)
 
             processing_time = time.time() - start_time
 
@@ -601,6 +603,7 @@ class PyMuPDF4LLMParser(BaseParser):
                         "it was added from the text layer at the end of the page, outside its section "
                         "and without headings or tables",
                     )
+            _add_form_values(Path(document.source_path), elements, metadata, warnings)
 
             processing_time = time.time() - start_time
 
@@ -693,6 +696,63 @@ def _ocr_server_exposure() -> str | None:
     if proxy_applies(scheme, host):
         return "a proxy setting applies to it (add 127.0.0.1 and localhost to NO_PROXY)"
     return None
+
+
+def _form_value_elements(path: Path) -> list[DocumentElement]:
+    """Elements listing a PDF's filled form values, under a heading for each page.
+
+    Raises:
+        ConversionError: If a field that holds a value cannot be read
+    """
+    elements: list[DocumentElement] = []
+    for page_number, on_page in groupby(read_form_values(path), key=lambda value: value.page):
+        heading = ElementMetadata(page_number=page_number, category_depth=1, extra={"from_form_fields": True})
+        elements.append(
+            DocumentElement(
+                element_type=ElementType.HEADING,
+                content=f"Form field values (page {page_number})",
+                metadata=heading,
+            ),
+        )
+        elements += [
+            DocumentElement(
+                element_type=ElementType.PARAGRAPH,
+                content=f"{field.label}: {field.value}",
+                metadata=ElementMetadata(page_number=page_number, extra={"from_form_fields": True}),
+            )
+            for field in on_page
+        ]
+    return elements
+
+
+def _add_form_values(
+    path: Path,
+    elements: list[DocumentElement],
+    metadata: dict[str, Any],
+    warnings: list[str],
+) -> None:
+    """Add a PDF's filled form values to what a parser read from its pages.
+
+    Call it after the gap report, which has to describe what the parser itself read.
+
+    # #CRITICAL: Data Integrity: Marker reads no field drawings, and MuPDF only what a field draws, which may
+    # be nothing or an earlier value. Nothing is added to an empty result: that makes the router try a parser
+    # that may read the pages
+    # #VERIFY: tests/unit/test_pdf_forms.py::test_every_pdf_parser_adds_the_form_values
+
+    Args:
+        path: The PDF that was parsed
+        elements: Elements the parser read; the form values are added to them
+        metadata: Result metadata; gets form_values_unread if a field with a value cannot be read
+        warnings: Result warnings; gets a line in that case
+    """
+    if not elements:
+        return
+    try:
+        elements += _form_value_elements(path)
+    except ConversionError:
+        metadata["form_values_unread"] = True
+        warnings.append("A filled form field could not be read: typed values may be missing")
 
 
 class _UnavailableOcrModel:
@@ -1052,6 +1112,7 @@ class MarkerParser(BaseParser):
                 warnings.append(server_notice)
             with closing(_open_pdf(document.source_path)) as pdf_doc:
                 _report_gaps(pdf_doc, elements, enhanced_metadata, warnings)
+            _add_form_values(Path(document.source_path), elements, enhanced_metadata, warnings)
 
             processing_time = time.time() - start_time
             logger.info(f"Marker processing completed in {processing_time:.2f}s")

@@ -243,7 +243,13 @@ class DocumentRouter:
                 if result.success:
                     logger.info(f"Successfully parsed with {parser.name}")
                     # A repaired file, or a page that gave nothing or needed its raw text, is not plainly complete
-                    signs = ("pdf_repaired", "pdf_read_errors", "pages_without_text", "pages_from_text_layer")
+                    signs = (
+                        "pdf_repaired",
+                        "pdf_read_errors",
+                        "pages_without_text",
+                        "pages_from_text_layer",
+                        "form_values_unread",
+                    )
                     incomplete = any(result.metadata.get(key) for key in signs)
                     document.update_status(
                         ProcessingStatus.REQUIRES_REVIEW if incomplete else ProcessingStatus.COMPLETED,

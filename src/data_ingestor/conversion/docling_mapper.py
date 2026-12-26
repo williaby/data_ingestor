@@ -1,13 +1,16 @@
 """Map a Docling JSON document into this repo's Document and element models."""
 
 import re
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 
 from docling_core.types.doc import (
+    BoundingBox,
     CodeItem,
     CoordOrigin,
     DocItem,
+    DocItemLabel,
     DoclingDocument,
     FormulaItem,
     ListItem,
@@ -29,8 +32,9 @@ from data_ingestor.core.models import (
     ElementType,
     ProcessingStatus,
 )
+from data_ingestor.utils.pdf_forms import FormValue
 
-__all__ = ["DOCLING_JSON_KEY", "docling_json_to_document"]
+__all__ = ["DOCLING_JSON_KEY", "add_form_values", "docling_json_to_document"]
 
 # Metadata key recording the conversion service status (for example "partial_success").
 CONVERSION_STATUS_KEY = "conversion_status"
@@ -104,6 +108,49 @@ def docling_json_to_document(
         elements=elements,
         parser_used="docling-serve",
     )
+
+
+def add_form_values(docling_json: dict[str, Any], values: list[FormValue]) -> dict[str, Any]:
+    """List the values filled into a form after the converted text, under a heading for each page.
+
+    docling-serve reads what is drawn on a page. A filled field may have no drawing, or the drawing of an
+    earlier value, so its value is missing from the conversion or wrong in it with nothing to say so.
+
+    The caller decides first whether the conversion holds text of its own: typed values must not stand
+    in for a scanned page that could not be read.
+
+    Args:
+        docling_json: DoclingDocument JSON as returned by the conversion service
+        values: The filled fields, ordered by page
+
+    Returns:
+        The JSON with the values added, or the same object if there are none to add
+
+    Raises:
+        ConversionError: If the JSON is not a valid Docling document
+    """
+    if not values:
+        return docling_json
+    _require_readable_version(docling_json.get("version"))
+    try:
+        doc = DoclingDocument.model_validate(docling_json)
+        for page_number, on_page in groupby(values, key=lambda value: value.page):
+            fields = list(on_page)
+            heading = f"Form field values (page {page_number})"
+            doc.add_heading(heading, level=1, prov=_provenance(page_number, fields[0], heading))
+            for field in fields:
+                text = f"{field.label}: {field.value}"
+                doc.add_text(label=DocItemLabel.TEXT, text=text, prov=_provenance(page_number, field, text))
+        return doc.export_to_dict()
+    except TREE_ERRORS:
+        msg = "Conversion output is not a valid Docling document"
+        raise ConversionError(msg) from None
+
+
+def _provenance(page_number: int, field: FormValue, text: str) -> ProvenanceItem:
+    left, top, right, bottom = field.box
+    box = BoundingBox(l=left, t=top, r=right, b=bottom, coord_origin=CoordOrigin.TOPLEFT)
+    return ProvenanceItem(page_no=page_number, bbox=box, charspan=(0, len(text)))
 
 
 def _require_readable_version(version: object) -> None:
