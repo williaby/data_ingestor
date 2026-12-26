@@ -119,8 +119,8 @@ Parsers are tried in priority order (lower number first) until one succeeds.
 
 A result that needs review (for example, pages with no extracted text) is reported with a warning and still exits 0.
 
-Marker reads no form field drawings, so its result also lists filled form values, as `chunk` does. The PyMuPDF parsers
-read what a field draws and can miss a value that has no drawing.
+Whichever parser succeeds, filled PDF form values are also listed as `chunk` lists them: Marker reads no field
+drawings, and a drawing can be missing or show an earlier value.
 
 Marker's optional LLM mode needs `MARKER_USE_LLM=true`, a server on the same machine in `MARKER_LLM_BASE_URL`, and
 `OPENROUTER_API_KEY` set to that server's key (any value if it needs none). Set these in the environment: they are

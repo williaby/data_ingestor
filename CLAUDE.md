@@ -319,7 +319,7 @@ Benchmarking (benchmarking/)
   `export.chunk_set` (`build_chunk_set`, `write_chunk_set`). It does not embed, store vectors, or search.
   Filled PDF form values (`utils/pdf_forms.py`) are added after the converted text, and only when that text
   alone yields chunks, so a list of fields never replaces the text stored for a page that could not be read.
-  `MarkerParser` adds them too.
+  The three PDF parsers add them too, only to a result that is not empty.
   `--document-id` and `--entity-id` are required UUIDs; `--confidential` is the default. The output
   directory is `--output-dir`, else the `DATA_INGESTOR_CHUNKS_DIR` setting (`/data/chunks`); the file mode
   is `DATA_INGESTOR_CHUNKS_FILE_MODE` (`644`). The command reads no consent record: it always writes
