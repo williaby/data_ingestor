@@ -317,6 +317,9 @@ Benchmarking (benchmarking/)
   Build it with `HybridDocumentChunker.from_settings`. The `chunk` command is the CLI entry point: it
   converts one file with docling-serve, chunks it with this chunker, and writes the chunk set with
   `export.chunk_set` (`build_chunk_set`, `write_chunk_set`). It does not embed, store vectors, or search.
+  Filled PDF form values (`utils/pdf_forms.py`) are added after the converted text, and only when that text
+  alone yields chunks, so a list of fields never replaces the text stored for a page that could not be read.
+  `MarkerParser` adds them too.
   `--document-id` and `--entity-id` are required UUIDs; `--confidential` is the default. The output
   directory is `--output-dir`, else the `DATA_INGESTOR_CHUNKS_DIR` setting (`/data/chunks`); the file mode
   is `DATA_INGESTOR_CHUNKS_FILE_MODE` (`644`). The command reads no consent record: it always writes
@@ -395,7 +398,7 @@ src/data_ingestor/
 │   ├── base.py       # BaseParser, BaseChunker
 │   ├── config.py     # Settings (Pydantic)
 │   └── exceptions.py
-├── utils/            # Format detection, LLM endpoint guard, rate limiter
+├── utils/            # Format detection, LLM endpoint guard, rate limiter, PDF form values
 └── cli/              # CLI interface
     └── main.py
 

@@ -43,6 +43,7 @@ this role and are not on the Chunk path. Whether they stay is not decided here.
 - Splits along the document structure under a token cap: `chunk_max_tokens` (512), counted with the Hugging Face
   tokenizer named by `chunk_tokenizer` (`Qwen/Qwen3-Embedding-0.6B`). A table that is split repeats its header row.
   Where one row is too long for the cap, each value is written with its row and column names instead.
+- Lists the values filled into a PDF's form fields after the converted text, under a heading for each page.
 - Gives each chunk a page range, a heading path, a cl100k_base token count and the document's labels.
 - Checks the set against the contract model, then writes it atomically.
 - Always writes `consent_on_file` as false, and refuses a file labelled as a tax return. Use it on made-up
@@ -54,7 +55,7 @@ this role and are not on the Chunk path. Whether they stay is not decided here.
 - A tax return is chunked only with consent on file. Every run lists the whole Tax Returns category and checks
   consent again. Consent is re-read before conversion and before the write.
 - Withdrawn consent, or a deleted tax return, rewrites the stored set with no chunks.
-- A document without page numbers is reported as unsupported. It does not fail the run.
+- A document without page numbers, or a dynamic XFA form, is reported as unsupported. It does not fail the run.
 - Prints the value for the next `--updated-since`, held back to cover any document that failed.
 - Holds a lock on the output directory so that only one run writes to it. Exits 1 if any document failed.
 
@@ -78,6 +79,9 @@ this role and are not on the Chunk path. Whether they stay is not decided here.
 ### Input
 
 - DOCX, HTML and plain text give no page numbers, so they cannot be chunked.
+- A dynamic XFA form cannot be chunked: its pages only say to open it in another viewer.
+- A tick or selection that is only a drawn shape, with no form field, is not listed with the field values.
+- A chunk set written before form values were listed lacks them until the document is chunked again.
 - A document with no extractable text (a blank scan, a page that is only a picture) is refused. In a store run it
   counts as failed every time and holds back the next `--updated-since` value.
 - Scanned input is untested. The OCR model of the local docling-serve used for development fails to load. What was

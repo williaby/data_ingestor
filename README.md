@@ -56,6 +56,11 @@ The single-file form always writes `consent_on_file` false, refuses a tax-return
 marks the document confidential unless `--not-confidential` is given. A conversion that docling-serve reports as
 partial is not written.
 
+Values filled into a PDF's form fields are listed as `label: value` under `Form field values (page N)`, after the
+converted text, so a value the converter also read appears twice. Fields a viewer does not show and passwords are left
+out. A dynamic XFA form is not chunked. A chunk set written by an earlier version lacks these values until the document
+is chunked again, so run once without `--updated-since`.
+
 With `--from-llc-manager`:
 
 - Set `DATA_INGESTOR_LLC_MANAGER_URL` (https, or http to the same machine) and an API key in
@@ -63,8 +68,8 @@ With `--from-llc-manager`:
 - Every run that reads its listings also checks consent on every tax return, whatever `--updated-since` says, and
   rewrites the chunk set of a withdrawn or deleted tax return without text.
 - Exit status 1 means a document failed, or the run could not do its work (for example a missing setting, a listing
-  that could not be read, or a busy output directory). A document with no page numbers is listed as unsupported, not
-  failed.
+  that could not be read, or a busy output directory). A document with no page numbers, or a dynamic XFA form, is
+  listed as unsupported, not failed.
 - Only one run can use an output directory at a time; a second one exits 1. The lock does not reach across hosts,
   so schedule a single job for a directory that hosts share. The lock file (`.chunk.lock`) is open to its owner
   only, so run every job on a directory as the same user.
@@ -113,6 +118,9 @@ Parsers are tried in priority order (lower number first) until one succeeds.
 | PyMuPDF | 100 | default | Text blocks with positions |
 
 A result that needs review (for example, pages with no extracted text) is reported with a warning and still exits 0.
+
+Marker reads no form field drawings, so its result also lists filled form values, as `chunk` does. The PyMuPDF parsers
+read what a field draws and can miss a value that has no drawing.
 
 Marker's optional LLM mode needs `MARKER_USE_LLM=true`, a server on the same machine in `MARKER_LLM_BASE_URL`, and
 `OPENROUTER_API_KEY` set to that server's key (any value if it needs none). Set these in the environment: they are
