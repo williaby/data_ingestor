@@ -12,8 +12,9 @@ Importing this module loads docling-core and transformers, which takes seconds.
 
 import logging
 import re
+import unicodedata
 import warnings
-from itertools import pairwise
+from itertools import accumulate, pairwise
 from typing import Any, Self, cast
 
 from docling_core.transforms.chunker.hierarchical_chunker import (
@@ -96,8 +97,12 @@ _WORD_BULLETS = {
 
 _MAX_RESPLIT_ATTEMPTS = 3
 _MAX_ROWS_ABOVE_HEADER = 2  # title rows above the first marked row that are taken into the header
-# A currency sign before a digit, or digits after a decimal point or thousands separator
-_AMOUNT_RE = re.compile(r"[$\u00a3\u00a5\u20ac]\s?\d|\d[.,]\d\d")
+# Numbers that name something in a label and are no amount: a year, or a form, schedule, part or section
+_NAMING_NUMBER_RE = re.compile(r"\b(?:(?:19|20)\d\d|(?:form|schedule|part|section)\s+\d+)\b", re.IGNORECASE)
+_TOTAL_RE = re.compile(r"\W*(?:(?:sub|grand)[\s-]*)?(?:total|balance)", re.IGNORECASE)
+_MAX_GROUP_LABEL = 80  # characters; a longer "label" is a note
+_MAX_GROUP_ROWS = 3  # a group and its subgroups
+_GROUP_SHARE = 4  # the group rows may take this fraction of a part's room, at most
 # docling-core warns with this text when headings or captions outlast the token budget.
 # The warning also quotes the chunk text, so it is recorded and logged without the text.
 _HEADINGS_DROPPED_MARKER = "Headers and captions for this chunk are longer"
@@ -264,13 +269,16 @@ def _labelled_cells(before: list[str], header: str, data: list[str], after: list
 # #VERIFY: tests/unit/test_hybrid_chunker.py::test_marked_row_with_a_value_beside_its_label_is_not_repeated and
 # ::test_row_the_model_may_have_missed_as_a_group_ends_the_group_above_it
 def _heads_group(cell: TableCell, text: str) -> bool:
-    """Whether a cell that is alone in its row names a group of the rows under it."""
+    """Whether a cell that is alone in its row names a group of the rows under it, and holds no value."""
+    rest = _NAMING_NUMBER_RE.sub("", text)
     return (
         cell.row_section
         and not cell.column_header
         and cell.row_span == 1
         and cell.start_col_offset_idx == 0
-        and not _AMOUNT_RE.search(text)
+        and len(text) <= _MAX_GROUP_LABEL
+        and not _TOTAL_RE.match(text)
+        and not any(char.isdigit() or unicodedata.category(char) == "Sc" for char in rest)
     )
 
 
@@ -279,7 +287,7 @@ def _group_rows(table: TableData, rows: list[str]) -> list[list[str]]:
 
     Group rows with nothing between them are kept together, as a group and its subgroup. The table model
     gives them no level, so a later group row replaces them all. Any other row with a single text may be a
-    group row that the model did not mark, so it ends the group.
+    group row that the model did not mark, so it ends the group, and so does a total.
     """
     grid = table.grid
     group: list[str] = []
@@ -291,26 +299,34 @@ def _group_rows(table: TableData, rows: list[str]) -> list[list[str]]:
             for cell, text in zip(cells, _cells(line), strict=False)
             if text
         }
-        alone = next(iter(filled.values())) if len(filled) == 1 else None
+        texts = [text for text in _cells(line) if text]
+        alone = next(iter(filled.values())) if len(filled) == 1 and len(set(texts)) == 1 else None
         is_group_row = alone is not None and table.num_cols > 1 and _heads_group(*alone)
         if alone and not (is_group_row and after_group_row):
             group = []
         above.append(group)
         if is_group_row:
-            group = [*group, line]
+            group = [*group, line][-_MAX_GROUP_ROWS:]
+        elif texts and _TOTAL_RE.match(texts[0]):
+            group = []  # what follows a total is not shown as part of its group
         after_group_row = is_group_row
     return above
 
 
 def _repeat_group_rows(parts: list[str], separator: str, groups: list[list[str]]) -> list[str]:
-    """Write above the first row of each part of a split table the group rows that head it."""
-    result: list[str] = []
-    row = 0
-    for part in parts:
-        head, mark, body = part.partition(f"\n{separator}\n")
-        result.append(head + mark + "".join(f"{line}\n" for line in groups[row]) + body)
-        row += len(body.rstrip("\n").split("\n"))
-    return result
+    """Write above the first row of each part of a split table the group rows that head it.
+
+    Parts that do not hold exactly the table's rows, one line each, are left as they are.
+    """
+    cut = [part.partition(f"\n{separator}\n") for part in parts]
+    sizes = [len(body.rstrip("\n").split("\n")) for _, _, body in cut]
+    if not all(mark for _, mark, _ in cut) or sum(sizes) != len(groups):
+        return parts
+    starts = accumulate(sizes, initial=0)
+    return [
+        head + mark + "".join(f"{line}\n" for line in groups[start]) + body
+        for (head, mark, body), start in zip(cut, starts, strict=False)
+    ]
 
 
 class _ItemSerializer:
@@ -387,12 +403,16 @@ class _LosslessChunker(HybridChunker):
             table = doc_chunk.model_copy(update={"text": "\n".join([*before, header, separator, *rows])})
             # Group rows are repeated only where every row still fits beside the header and the longest of them
             groups = _group_rows(items[0].data, rows)
-            longest = max(self.tokenizer.count_tokens("".join(f"{line}\n" for line in group)) for group in groups)
-            room = available_length - longest
+            sizes = [self.tokenizer.count_tokens("".join(f"{line}\n" for line in group)) for group in groups]
+            share = available_length // _GROUP_SHARE
+            groups = [group if size <= share else [] for group, size in zip(groups, sizes, strict=True)]
+            room = available_length - max((size for size in sizes if size <= share), default=0)
             # Counted with the newline, as docling-core does: over the budget it would split the table by columns
             if any(self.tokenizer.count_tokens(f"{prefix}{row}\n") > room for row in rows):
                 groups, room = [[]] * len(rows), available_length
-            parts = _repeat_group_rows(super().segment(table, room, doc_serializer), separator, groups)
+            parts = super().segment(table, room, doc_serializer)
+            if any(groups):
+                parts = _repeat_group_rows(parts, separator, groups)
             return self._with_notes(parts, after, available_length)
 
         pieces: list[str] = []

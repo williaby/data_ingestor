@@ -501,6 +501,70 @@ def test_marked_row_with_a_value_beside_its_label_is_not_repeated() -> None:
     assert sum("Subtotal" in line for lines in chunks for line in lines) == 1
 
 
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Loss $(500)",
+        "Loss (500)",
+        "Loss -500",
+        "Loss USD 4100",
+        "Proceeds 52000",
+        "Rate 37%",
+        "Fee $.75",
+        "Kept \u20ac",
+    ],
+)
+def test_marked_row_that_holds_a_value_is_not_repeated(label: str) -> None:
+    """Accounting negatives and whole numbers are values too."""
+    rows = [["Item", "Amount"], [f"\u00a7{label}"], *_items("short")]
+
+    chunks = _sectioned_table_chunks(rows, cap=40)
+
+    assert sum(label in line for lines in chunks for line in lines) == 1
+
+
+@pytest.mark.parametrize("label", ["Tax year 2023", "Schedule 1", "Part 2 income"])
+def test_a_year_or_a_schedule_number_names_a_group(label: str) -> None:
+    rows = [["Item", "Amount"], [f"\u00a7{label}"], *_items("short")]
+
+    chunks = _sectioned_table_chunks(rows, cap=40)
+
+    assert len(chunks) > 1
+    assert all(_labels_above(chunks, item)[-1] == label for item, _ in _items("short"))
+
+
+def test_rows_after_a_total_are_not_shown_as_part_of_its_group() -> None:
+    rows = [["Item", "Amount"], ["\u00a7Long term", ""], *_items("long"), ["Total long term", "28.00"]]
+    rows += _items("withheld")
+
+    chunks = _sectioned_table_chunks(rows, cap=40)
+
+    later = [lines for lines in chunks if lines[lines.index("| - | - |") + 1].startswith("| withheld")]
+    assert later
+    assert not any("Long term" in line for lines in later for line in lines)
+
+
+def test_a_long_note_marked_as_a_group_row_is_not_repeated() -> None:
+    note = "Amounts under the limit are included here and are not shown again on any later page of this form"
+    rows = [["Item", "Amount"], [f"\u00a7{note}"], *_items("short", 60)]
+
+    chunks = _sectioned_table_chunks(rows, cap=200)
+
+    assert len(chunks) > 1
+    assert sum(note in line for lines in chunks for line in lines) == 1
+
+
+@pytest.mark.parametrize("group", [[], [["\u00a7Short term", ""]]], ids=["no-group-row", "with-a-group-row"])
+def test_a_table_docling_cuts_into_more_parts_than_rows_is_still_chunked(group: list[list[str]]) -> None:
+    """A row that fits only without its line break is cut in pieces, which have no row to put a group above."""
+    rows = [["h0", "h1"], *group, *[[f"r{i}c0", f"r{i}c1"] for i in range(3)]]
+
+    for cap in range(12, 24):
+        lines = [line for chunk in _sectioned_table_chunks(rows, cap, _NewlineTokenizer) for line in chunk]
+
+        assert any("r2c1" in line for line in lines), cap
+
+
 def test_group_row_that_leaves_no_room_for_a_row_is_not_repeated() -> None:
     label = " ".join(f"word{i}" for i in range(16))
     rows = [["Item", "Amount"], [f"\u00a7{label}", ""], *_items("short")]

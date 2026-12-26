@@ -106,9 +106,10 @@ this role and are not on the Chunk path. Whether they stay is not decided here.
 ### Quality
 
 - A split table repeats a group row only if the table model marked it, it is alone in its row and in the first
-  column, it holds no amount, and it leaves room for the rows. It is not repeated where a table is written one value
-  per line. Any other row with a single text ends the group, so no group row is repeated after it until the next
-  marked one.
+  column, it is a short label with no currency sign and no number but a year or a form, schedule, part or section
+  number, and it leaves room for the rows. It is not repeated where a table is written one value per line. A total
+  or any other row with a single text ends the group, so no group row is repeated after it until the next marked
+  one.
 - A later group row replaces the earlier ones, so a later subgroup is repeated without its parent group. A group row
   that the model did not mark and read as two or more texts does not end the group above it, so a later part can show
   the wrong group.
