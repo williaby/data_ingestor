@@ -81,6 +81,7 @@ this role and are not on the Chunk path. Whether they stay is not decided here.
 - DOCX, HTML and plain text give no page numbers, so they cannot be chunked.
 - A dynamic XFA form cannot be chunked: its pages only say to open it in another viewer.
 - A tick or selection that is only a drawn shape, with no form field, is not listed with the field values.
+- A tick box unticked by a tool that leaves the old stored value behind can still be listed as selected.
 - A chunk set written before form values were listed lacks them until the document is chunked again.
 - A document with no extractable text (a blank scan, a page that is only a picture) is refused. In a store run it
   counts as failed every time and holds back the next `--updated-since` value.
