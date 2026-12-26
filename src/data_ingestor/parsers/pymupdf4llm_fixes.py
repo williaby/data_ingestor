@@ -13,6 +13,7 @@ or amount set in two sizes or styles, as small capitals and small cents are.
 import html
 import logging
 import re
+import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -31,6 +32,9 @@ _MARKED_SPACE = re.compile(rf"([*_`~]*) ([*_`~]*)(\[?)([{_SAME_MARK}{_JOIN_MARK}
 # Only characters that are bullets and nothing else. Boxes and dots can be a form's answer, ">" a threshold,
 # and a dagger or pilcrow a reference, so they stay as they are
 _BULLETS = ("- ", "* ", "\u2022", "\uf0a7", "\uf0b7")
+
+# Unicode's classes of right-to-left letters and digits
+_RIGHT_TO_LEFT = ("R", "AL", "AN")
 
 # Small raised text that is part of the word before it, not a note on it
 _PART_OF_THE_WORD = re.compile(r"\s*(?:(?:st|nd|rd|th)(?![a-z])|[\u00ae\u00a9\u2122\u2120])", re.IGNORECASE)
@@ -162,7 +166,7 @@ def _join_touching(textpage: Any, lines: list[Any]) -> None:
     pymupdf4llm joins touching spans only if their sizes and styles are equal, and puts a space between all others:
     "D EFENDANT" for small capitals, "$1,234 .56" for small cents. The spans stay separate, so each keeps its link.
     """
-    spaces: list[Any] | None = None
+    spaces: dict[tuple[int, int], list[Any]] | None = None
     for _, spans in lines:
         left: dict[str, Any] | None = None  # the span before
         run = ""  # what that span reads together with the spans joined to it
@@ -170,22 +174,29 @@ def _join_touching(textpage: Any, lines: list[Any]) -> None:
             text = span["text"]
             if left is not None and _touch(left, span, run):
                 spaces = _spaces(textpage) if spaces is None else spaces
-                if not any(_between(space, left["bbox"], span["bbox"]) for space in spaces):
+                on_the_line = spaces.get((span["block"], span["line"]), [])
+                if not any(_between(space, left["bbox"], span["bbox"]) for space in on_the_line):
                     span["text"] = (_SAME_MARK if _markup(left) == _markup(span) else _JOIN_MARK) + text
                     left, run = span, run + text
                     continue
             left, run = span, text
 
 
-def _spaces(textpage: Any) -> list[Any]:
-    """Where the page's runs of white space are. The library drops a span that holds nothing else."""
-    return [
-        pymupdf.Rect(span["bbox"])
+def _spaces(textpage: Any) -> dict[tuple[int, int], list[Any]]:
+    """Where each line's runs of white space are. The library drops a span that holds nothing else.
+
+    Blocks and lines are numbered as ``get_raw_lines`` numbers them.
+    """
+    blocks = [
+        block
         for block in textpage.extractDICT()["blocks"]
-        for line in block.get("lines", [])
-        for span in line["spans"]
-        if not span["text"].strip()
+        if block["type"] == 0 and not pymupdf.Rect(block["bbox"]).is_empty
     ]
+    return {
+        (number, place): [pymupdf.Rect(span["bbox"]) for span in line["spans"] if not span["text"].strip()]
+        for number, block in enumerate(blocks)
+        for place, line in enumerate(block["lines"])
+    }
 
 
 def _between(space: Any, left: Any, right: Any) -> bool:
@@ -200,7 +211,9 @@ def _touch(left: dict[str, Any], right: dict[str, Any], run: str) -> bool:
 
     Only pieces MuPDF read as one line are joined: a form entry added after the page's text is usually in another.
     Raised and lowered text is not on the baseline. Digits are joined to a number only if set as it is, so that
-    "$500" and a small note "1" do not read as "$5001", nor "$500." and a note "2" as "$500.2".
+    "$500" and a small note "1" do not read as "$5001", nor "$500." and a note "2" as "$500.2". Right-to-left text
+    is left alone: its spans are read from right to left, so a space at their shared edge is at neither end looked at.
+    A span the library turns into a list dash is not joined to what follows: "*" and "500" would read "-500".
     """
     before, after = left["text"][-1:], right["text"][:1]
     size = min(left["size"], right["size"])
@@ -211,10 +224,12 @@ def _touch(left: dict[str, Any], right: dict[str, Any], run: str) -> bool:
         and abs(right["origin"][1] - left["origin"][1]) <= 0.05 * size
         and abs(right["bbox"].x0 - left["bbox"].x1) <= 0.1 * size  # the gap the library itself allows
         and not (before.isspace() or after.isspace())
-        and (alike or not (run.rstrip(".,")[-1:].isdigit() and after.isdigit()))
+        and (alike or not (run.rstrip(".,)]%")[-1:].isdigit() and after.isdigit()))
+        and not any(unicodedata.bidirectional(char) in _RIGHT_TO_LEFT for char in left["text"] + right["text"])
         and not (left["char_flags"] ^ right["char_flags"]) & pymupdf.mupdf.FZ_STEXT_STRIKEOUT
         and left["color"] == right["color"]  # white text stays apart from what is shown
-        and left["text"] not in _BULLETS,  # its dash would join the item: "-500" reads as a negative amount
+        and left["text"] not in _BULLETS  # its dash would join the item: "-500" reads as a negative amount
+        and left["text"].strip() != "*",
     )
 
 

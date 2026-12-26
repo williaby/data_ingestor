@@ -3,6 +3,7 @@
 import importlib.util
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import fitz  # PyMuPDF  # type: ignore[import-untyped]
@@ -12,6 +13,7 @@ from data_ingestor.chunking import TokenChunker
 from data_ingestor.core.base import BaseParser
 from data_ingestor.core.exceptions import ParserError
 from data_ingestor.core.models import Document, DocumentElement, DocumentFormat, ElementType, ProcessingStatus
+from data_ingestor.parsers import pymupdf4llm_fixes
 from data_ingestor.parsers.pdf_parser import MarkerParser, PyMuPDF4LLMParser, PyMuPDFParser
 from data_ingestor.parsers.pymupdf4llm_fixes import HYPHEN_MARK
 from data_ingestor.pipeline.router import DocumentRouter
@@ -1978,8 +1980,10 @@ class TestPyMuPDF4LLMSaysWhatThePageSays:
             ([("Balance due: $500.", "helv", 11), ("2", "helv", 6), (" See note.", "helv", 11)], "$500. 2 See"),
             ([("On lines 12,", "helv", 11), ("3", "helv", 6)], "12, 3"),
             ([("Account", "helv", 11), (" ", "helv", 3.5), ("holder", "hebo", 11)], "Account **holder**"),
+            ([("Cost (500)", "helv", 11), ("2", "helv", 6)], "(500) 2"),
+            ([("Total for the year ", "helv", 11), ("*", "helv", 8), ("500 estimated", "helv", 11)], "- 500"),
         ],
-        ids=["note-then-period", "period-then-note", "comma-then-note", "tiny-space"],
+        ids=["note-then-period", "period-then-note", "comma-then-note", "tiny-space", "note-after-a-bracket", "star"],
     )
     def test_a_note_number_or_a_small_space_is_not_closed_up(
         self,
@@ -1990,6 +1994,36 @@ class TestPyMuPDF4LLMSaysWhatThePageSays:
         _write_runs(tmp_path / "apart.pdf", [pieces])
 
         assert kept in _parsed_text(tmp_path / "apart.pdf")
+
+    @pytest.mark.parametrize(
+        ("left", "right"),
+        [(" \u05d0\u05d1", "\u05d2\u05d3"), (" \u0627\u0628", "\u062c\u062f"), ("\u0661 ", "\u0662")],
+        ids=["hebrew", "arabic", "arabic-digits"],
+    )
+    def test_right_to_left_spans_are_left_as_they_are(self, left: str, right: str) -> None:
+        """MuPDF reads them from right to left, so the space between two is at neither end looked at.
+
+        A drawn page cannot make this: PyMuPDF puts each space in a span of its own.
+        """
+        spans = [
+            {
+                "flags": 0,
+                "char_flags": 0,
+                "color": 0,
+                "block": 0,
+                "line": 0,
+                "font": "F",
+                "size": 10.0,
+                "text": text,
+                "bbox": fitz.Rect(x, 90, x + 10, 102),
+                "origin": (x, 100),
+            }
+            for text, x in ((left, 10), (right, 20))
+        ]
+
+        pymupdf4llm_fixes._join_touching(SimpleNamespace(extractDICT=lambda: {"blocks": []}), [[None, spans]])
+
+        assert spans[1]["text"] == right
 
     def test_two_linked_pieces_that_touch_keep_both_links(self, tmp_path: Path) -> None:
         pdf = fitz.open()
