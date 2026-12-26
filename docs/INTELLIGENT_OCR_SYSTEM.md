@@ -1,5 +1,8 @@
 # Intelligent OCR Decision System
 
+> **Superseded design, never built.** The `chunk` command gets OCR from docling-serve. OCR routing belongs to the
+> earlier stages of the pipeline. See [PROJECT_PLAN.md](PROJECT_PLAN.md).
+
 **Document**: Technical specification for adaptive OCR routing
 **Date**: 2025-11-03
 **Author**: Byron Williams

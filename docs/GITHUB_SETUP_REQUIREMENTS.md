@@ -1,5 +1,9 @@
 # .github Folder Setup Requirements for data_ingestor
 
+> **Superseded.** A planning note from 2025-11-03. The files in `.github/` are the current setup.
+
+<!-- end of banner -->
+
 > Comprehensive analysis of .github configurations from reference projects and organization-level repository
 
 **Date:** 2025-11-03

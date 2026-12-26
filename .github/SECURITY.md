@@ -60,61 +60,66 @@ When using Data Ingestor, we recommend:
 - ✅ Validate all document inputs (especially untrusted PDFs)
 - ✅ Run in sandboxed environments for untrusted content
 - ✅ Monitor for security advisories
-- ✅ Review our [CHANGELOG](CHANGELOG.md) for security fixes
 
 ## Document Processing Security Considerations
 
 **Data Ingestor processes potentially untrusted documents.** Please be aware:
 
 ### Input Validation
-- All file paths are sanitized to prevent directory traversal
-- MIME type validation prevents format confusion attacks
-- File size limits prevent resource exhaustion
+
+- The format of a file given to `process` is detected from its content and extension
+- `process` refuses files over `max_file_size_mb` (500 by default)
+- `chunk` uploads at most 100 MB to docling-serve and downloads at most 100 MB from the document store
+- A document ID must be a UUID, so it cannot name a path outside the output directory
 
 ### Parser Security
+
 - PDF parsers may be vulnerable to malformed documents
 - OCR processing can be resource-intensive (potential DoS)
-- External content extraction is disabled by default
 
 ### Recommended Security Controls
+
+Set a lower size limit for local parsing, either with `DATA_INGESTOR_MAX_FILE_SIZE_MB=100` or in code. In code,
+`DocumentRouter` checks the limit and raises `ParserError` for a file over it. Calling a parser's `parse()` directly
+does not check.
+
 ```python
 from data_ingestor.core.config import Settings
+from data_ingestor.core.models import DocumentFormat
+from data_ingestor.parsers.pdf_parser import PyMuPDFParser
+from data_ingestor.pipeline.router import DocumentRouter
 
-settings = Settings(
-    max_file_size_mb=100,  # Limit file sizes
-    validate_strict=True,   # Strict validation mode
-)
+settings = Settings(max_file_size_mb=100)  # refuse files over 100 MB
+router = DocumentRouter(settings)
+parser = PyMuPDFParser(settings.get_parser_config("pymupdf"))
+router.parser_registry.register(parser, [DocumentFormat.PDF])
+document, result = router.process_document(source_path="document.pdf")
 ```
 
 ## Known Security Considerations
 
 ### PDF Processing (marker-pdf)
-- **License**: GPL-3.0 (be aware of licensing implications)
-- **CVE-2025-78558**: ReDoS vulnerability in constrained regex dependency
-  - Mitigation: Input validation on regex patterns
-  - Trade-off: Advanced PDF features vs vulnerability exposure
-  - For production: Consider skipping `--with advanced-pdf` group
+
+- Marker is optional. It is installed only with `--extra advanced-pdf`
+- The marker-pdf 2.x package is Apache-2.0 licensed. Its model weights have their own license
 
 ### Dependency Security
-- We use multiple security scanning tools:
-  - **Safety**: Python dependency vulnerability scanning
-  - **Bandit**: Python code security analysis
-  - **CodeQL**: Semantic code analysis
-  - **Semgrep**: Pattern-based security checks
-  - **Trivy**: Container and dependency scanning
-  - **Snyk**: Real-time vulnerability monitoring
+
+- GitHub workflows run CodeQL, Bandit, dependency review and OpenSSF Scorecard
+- `make security` runs pip-audit and Bandit locally
+- The security analysis workflow notes that Semgrep and GitGuardian run as GitHub apps
 
 ## Security Scanning Schedule
 
-- **On every PR**: CodeQL, Bandit, Safety checks
-- **Weekly**: Comprehensive security analysis, dependency audits
-- **On dependency updates**: Automated vulnerability scanning
+- **On pull requests**: CodeQL, Bandit, dependency review
+- **Weekly**: the CodeQL and security analysis workflows
+- **Dependency updates**: Dependabot and Renovate are configured in the repository
 
 ## Additional Resources
 
 - [Organization Security Policy](https://github.com/williaby/.github/blob/main/SECURITY.md)
 - [Code of Conduct](https://github.com/williaby/.github/blob/main/CODE_OF_CONDUCT.md)
-- [OpenSSF Scorecard](https://scorecard.dev/viewer/?uri=github.com/Byron/data_ingestor)
+- [OpenSSF Scorecard](https://scorecard.dev/viewer/?uri=github.com/williaby/data_ingestor)
 
 ## Security Contact
 
@@ -127,5 +132,5 @@ We appreciate security researchers who responsibly disclose vulnerabilities. Con
 
 ---
 
-**Last Updated**: 2025-11-05
+**Last Updated**: 2026-12-25
 **Policy Version**: 1.0

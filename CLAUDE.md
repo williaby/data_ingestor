@@ -61,15 +61,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-**Data Ingestor** is a production-grade RAG data ingestion pipeline that transforms diverse document formats (PDF, DOCX, HTML, Video, Audio) into high-quality, structured data through intelligent routing, adaptive OCR, and comprehensive format support.
+**Data Ingestor** is the Chunk stage of a document pipeline (Ingest, Prepare-Doc or Prepare-Audio, Unify, Chunk).
+It turns a document into chunks with page numbers and heading paths, for retrieval over private tax and legal
+papers. Embedding, vector stores, search and chat are out of scope. It also has a local PDF parsing command and a
+DocLayNet benchmark.
 
-**Current Phase**: Phase 1b - Performance Benchmarking & Baseline Establishment (see [docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md))
+**Current Phase**: Chunk stage (see [docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md))
 
-**Key Differentiators**:
-- Intelligent OCR routing (~5x average speedup vs blanket OCR - Phase 2)
-- Hybrid parser architecture (Marker Apache-2.0 + Docling MIT)
-- 97.9% table accuracy with Docling TableFormer (Phase 2)
-- Comprehensive evaluation framework with DocLayNet (81,471 documents)
+**Key Facts**:
+- `chunk` converts with a docling-serve service and writes one chunk set per document
+  ([docs/CHUNK_SET_FORMAT.md](docs/CHUNK_SET_FORMAT.md))
+- `process` parses PDF files only, with Marker (optional) or the PyMuPDF parsers
+- Marker's LLM mode accepts only an endpoint on the same machine
 
 ## Development Workflow
 
@@ -136,15 +139,15 @@ uv run data-ingestor health
 uv run data-ingestor chunk sample.pdf --document-id <uuid> --entity-id <uuid> --output-dir ./chunks
 ```
 
-### Benchmarking (Phase 1b)
+### Benchmarking
 ```bash
-# Run all benchmarks
+# Needs data/benchmarks/config.yaml (copy data/benchmarks/config.example.yaml) and the DocLayNet data
 uv run data-ingestor benchmark
 
 # Specific dataset/parser combination
 uv run data-ingestor benchmark -d doclaynet -p pymupdf
 
-# Custom dataset config (see data/benchmarks/config.example.yaml) and output file
+# Custom dataset config (see data/benchmarks/config.example.yaml); -o takes a bare name (under --output-dir) or a path
 uv run data-ingestor benchmark -d doclaynet -p pymupdf --config my-config.yaml -o baseline.json
 
 # Generate reports
@@ -173,25 +176,24 @@ make test-performance
 make test-smoke
 
 # Alternative: nox sessions (cross-version testing)
-nox -s tests              # Full suite on Python 3.11, 3.12
-nox -s unit               # Unit tests only
-nox -s component          # Component tests with mocks
-nox -s integration        # Integration tests
+uv run nox -s tests       # Full suite on Python 3.11, 3.12
+uv run nox -s unit        # All tests except those marked slow, integration or another layer
+uv run nox -s integration -- --cov-fail-under=0  # Integration tests (alone they are below the 70% coverage floor)
 ```
 
 ### Running Single Tests
 ```bash
 # Run specific test file
-uv run pytest tests/unit/test_pdf_parser.py -v
+uv run pytest tests/test_pdf_parsers.py -v
 
 # Run specific test function
-uv run pytest tests/unit/test_pdf_parser.py::test_parse_simple_pdf -v
+uv run pytest tests/test_pdf_parsers.py::TestPyMuPDFParser::test_parse_basic_pdf -v
 
 # Run with debugging
-uv run pytest tests/unit/test_pdf_parser.py -v -s --pdb
+uv run pytest tests/test_pdf_parsers.py -v -s --pdb
 
-# Run with coverage for specific module
-uv run pytest tests/unit/ --cov=src/data_ingestor/parsers --cov-report=term-missing
+# Run with coverage for specific module (switch off the total coverage floor)
+uv run pytest tests/test_pdf_parsers.py --cov=src/data_ingestor/parsers --cov-report=term-missing --cov-fail-under=0
 ```
 
 ### Code Quality
@@ -206,8 +208,8 @@ make lint
 uv run black .
 uv run ruff check --fix .
 uv run mypy src
-markdownlint **/*.md
-yamllint .
+markdownlint **/*.md     # not installed by uv sync
+yamllint .               # not installed by uv sync
 ```
 
 ### Security
@@ -236,9 +238,9 @@ DocumentRouter (pipeline/router.py)
     └── Deduplication cache (hash-based)
 
 PDF Parsers (parsers/pdf_parser.py)
-    ├── MarkerParser (priority: 10) - Advanced tables/formulas, intelligent OCR
-    ├── PyMuPDF4LLMParser (priority: 100) - LLM-optimized markdown
-    └── PyMuPDFParser (priority: 100) - Fast, reliable fallback
+    ├── MarkerParser (priority: 10) - Layout models, tables and formulas; optional
+    ├── PyMuPDF4LLMParser (priority: 100) - Markdown from the text layer
+    └── PyMuPDFParser (priority: 100) - Text blocks with positions
 
 Conversion (conversion/)
     ├── DoclingServeClient - HTTP client for a docling-serve service (DocumentConverter protocol)
@@ -249,17 +251,23 @@ Chunking (chunking/)
     ├── ByTitleChunker - Section-aware, preserves structure
     └── HybridDocumentChunker - Docling tree-aware, token-capped, citation-ready (lazy import)
 
+Chunk stage jobs
+    ├── pipeline/chunk_job.py - convert one file and build its chunk set
+    ├── pipeline/documents_sync.py - chunk the documents the document store lists
+    └── sources/documents_api.py - HTTP client for the document store
+
 Export (export/)
     ├── exporter.py - JSON with full metadata, Markdown with YAML front matter, dual export
+    ├── contract.py - chunk contract models, JSON Schema and validate_chunk_set
     └── chunk_set.py - chunk-set JSON per document ({document_id}.json) for the consuming application,
         written atomically; tax returns are gated on consent
 
 Evaluation (evaluation/)
-    ├── DocLayNetEvaluator - Layout F1
-    └── Metrics: layout F1, section F1, reading order F1, Kendall tau, CER
+    ├── DocLayNetEvaluator - Layout F1; reading order only where the annotations carry it
+    └── Metrics: CER, layout F1, section F1, reading order F1, Kendall tau
 
 Benchmarking (benchmarking/)
-    ├── BenchmarkOrchestrator - Multi-dataset parallel execution
+    ├── BenchmarkOrchestrator - Runs each dataset and parser
     ├── BenchmarkRunner - Dataset-specific processing
     └── BenchmarkReporter - HTML/JSON/CSV report generation
 ```
@@ -270,7 +278,8 @@ Benchmarking (benchmarking/)
 - Each format has multiple parsers registered with priority ordering
 - On failure, automatically tries next parser in chain
 - Tracks which parser succeeded for monitoring
-- **Critical Assumption**: At least one parser must be registered per supported format (#CRITICAL tag in [router.py](src/data_ingestor/pipeline/router.py:49))
+- **Critical Assumption**: At least one parser must be registered per supported format (#CRITICAL tag in
+  [router.py](src/data_ingestor/pipeline/router.py))
 
 **Multi-Stage Format Detection**:
 1. libmagic (MIME type from file content)
@@ -278,10 +287,12 @@ Benchmarking (benchmarking/)
 3. File extension fallback
 - **Edge Case**: May misdetect formats for files with incorrect extensions (#EDGE tag in code)
 
-**Page-by-Page Processing**:
-- Large PDFs processed page-by-page to limit memory usage
-- Prevents memory exhaustion on large files (>500MB)
-- **Critical Assumption**: Large files can exhaust memory (#CRITICAL tag in [pdf_parser.py](src/data_ingestor/parsers/pdf_parser.py:43))
+**Large Files**:
+- `PyMuPDFParser` reads a PDF page by page
+- `DocumentRouter` refuses a file over a parser's `max_file_size_mb` (500 from settings); a parser's `parse()`
+  called directly does not check
+- **Critical Assumption**: Large files can exhaust memory (#CRITICAL tag in
+  [pdf_parser.py](src/data_ingestor/parsers/pdf_parser.py))
 
 **Response-Aware Development (RAD)**:
 - Code contains assumption tags: `#CRITICAL`, `#ASSUME`, `#EDGE`, `#VERIFY`
@@ -291,7 +302,7 @@ Benchmarking (benchmarking/)
 ### Important Implementation Details
 
 **Parser Priority System**:
-- **Marker**: Priority 10 (highest quality, GPU-accelerated, optional dependency)
+- **Marker**: Priority 10 (optional dependency; uses a GPU when one is present)
 - **PyMuPDF4LLM**: Priority 100 (LLM-optimized, reliable)
 - **PyMuPDF**: Priority 100 (fast fallback)
 - When multiple parsers have same priority, registration order determines precedence
@@ -306,6 +317,9 @@ Benchmarking (benchmarking/)
   Build it with `HybridDocumentChunker.from_settings`. The `chunk` command is the CLI entry point: it
   converts one file with docling-serve, chunks it with this chunker, and writes the chunk set with
   `export.chunk_set` (`build_chunk_set`, `write_chunk_set`). It does not embed, store vectors, or search.
+  Filled PDF form values (`utils/pdf_forms.py`) are added after the converted text, and only when that text
+  alone yields chunks, so a list of fields never stands in for a conversion with no text at all. The check is
+  per document, not per page. The three PDF parsers add them too, only to a result that is not empty.
   `--document-id` and `--entity-id` are required UUIDs; `--confidential` is the default. The output
   directory is `--output-dir`, else the `DATA_INGESTOR_CHUNKS_DIR` setting (`/data/chunks`); the file mode
   is `DATA_INGESTOR_CHUNKS_FILE_MODE` (`644`). The command reads no consent record: it always writes
@@ -321,7 +335,8 @@ Benchmarking (benchmarking/)
   `DATA_INGESTOR_LLC_MANAGER_API_KEY` or `_API_KEY_FILE`), downloads each file to a private temp
   directory, and chunks it. `--updated-since` limits the document listing only (and the service stamps
   `updated_at` when a transaction starts, so the next mark must overlap: the run prints "Next
-  --updated-since", 5 minutes before the newest `updated_at` listed or the oldest failed one): every run also lists
+  --updated-since", 5 minutes before the newest `updated_at` listed or the oldest failed one, and no later than the
+  caller's own value, or `none`, when nothing was listed or a failed document's time is unknown): every run also lists
   the whole Tax Returns category and reconciles consent for each, and consent is re-read from the
   current record before conversion and again before the write. It exits 1 if any document failed (one
   that can never be chunked is reported as unsupported instead, and its stored set keeps its text only
@@ -341,33 +356,39 @@ Benchmarking (benchmarking/)
 - **Markdown**: Human-readable with YAML front matter
 - **Both**: Creates `.json` and `.md` files from single command
 
-**Evaluation Framework** (Phase 1b):
-- **DocLayNet**: 81,471 documents, layout F1 (its annotations carry no reading order, so none is reported)
-- Table structure has no evaluator yet (Phase 2)
+**Evaluation Framework**:
+- **DocLayNet**: layout F1 for parsers that give bounding boxes; its published annotations carry no reading order
+- **Metrics**: see `evaluation/metrics/`; table structure has no evaluator yet (Phase 2)
 
 ## Project Structure
 
 ```
 src/data_ingestor/
-├── parsers/          # Document parsers (PDF, DOCX, HTML, etc.)
+├── parsers/          # PDF parsers
 │   └── pdf_parser.py # PyMuPDF, PyMuPDF4LLM, Marker parsers
-├── pipeline/         # Document routing and orchestration
-│   └── router.py     # DocumentRouter, ParserRegistry
+├── pipeline/         # Routing and chunk jobs
+│   ├── router.py     # DocumentRouter, ParserRegistry
+│   ├── chunk_job.py
+│   └── documents_sync.py
+├── sources/          # Document store API client
+│   └── documents_api.py
 ├── conversion/       # docling-serve client and Docling JSON mapper
 │   ├── docling_client.py
 │   └── docling_mapper.py
 ├── chunking/         # Chunking strategies
 │   ├── token_chunker.py
 │   ├── by_title_chunker.py
+│   ├── packing.py
 │   └── hybrid_chunker.py  # HybridDocumentChunker (loads transformers; re-exported lazily)
 ├── export/           # Export to JSON, Markdown, and chunk sets
 │   ├── exporter.py
+│   ├── contract.py   # Chunk contract models and validation
+│   ├── schemas/      # rag_chunk_set.schema.json
 │   └── chunk_set.py  # build_chunk_set, write_chunk_set, reconcile_consent (consent gate for tax returns)
 ├── evaluation/       # Evaluation framework
 │   ├── base.py       # BaseEvaluator
 │   ├── doclaynet_evaluator.py
-│   ├── pubtables_evaluator.py
-│   └── metrics/      # Text, structure, layout, table metrics
+│   └── metrics/      # Text, structure and layout metrics
 ├── benchmarking/     # Benchmark orchestration
 │   ├── orchestrator.py
 │   ├── runner.py
@@ -377,22 +398,20 @@ src/data_ingestor/
 │   ├── base.py       # BaseParser, BaseChunker
 │   ├── config.py     # Settings (Pydantic)
 │   └── exceptions.py
-├── utils/            # Utilities
-│   └── format_detector.py
+├── utils/            # Format detection, LLM endpoint guard, rate limiter, PDF form values
 └── cli/              # CLI interface
     └── main.py
 
 tests/
+├── test_*.py         # Parser, router, CLI and chunker tests
 ├── unit/             # Unit tests (60% of pyramid)
 ├── integration/      # Integration tests (30%)
 ├── performance/      # Performance/stress tests
 └── conftest.py       # Pytest fixtures and configuration
 
 docs/                 # Documentation
-├── PROJECT_PLAN.md   # Comprehensive project plan and roadmap
-├── INTELLIGENT_OCR_SYSTEM.md
-├── DOCLING_INTEGRATION.md
-├── MULTIMODAL_RAG_ROADMAP.md
+├── PROJECT_PLAN.md   # Plan for the Chunk stage
+├── CHUNK_SET_FORMAT.md
 └── PERFORMANCE_BENCHMARKING_GUIDE.md
 
 tmp_cleanup/          # Temporary reference files (anti-compaction)
@@ -437,8 +456,8 @@ tmp_cleanup/          # Temporary reference files (anti-compaction)
 
 ### Coverage Requirements
 - Minimum 80% coverage on `src/` directory
-- Configurable via `COVERAGE_FAIL_UNDER` environment variable
-- Set to 0 for focused testing: `COVERAGE_FAIL_UNDER=0 make test`
+- A run with coverage fails below 70% (`fail_under` in `pyproject.toml`)
+- For focused testing, pass `--cov-fail-under=0` to pytest
 
 ### Automated Testing Configuration
 
@@ -455,7 +474,7 @@ tmp_cleanup/          # Temporary reference files (anti-compaction)
 **Examples of Auto-Approved Commands:**
 ```bash
 uv run pytest -v --cov=src --cov-report=term-missing
-uv run pytest tests/unit/test_pdf_parser.py -v --tb=short
+uv run pytest tests/test_pdf_parsers.py -v --tb=short
 uv run pytest -m "not slow" --cov=src --maxfail=3
 uv run pytest tests/unit/ -n auto -v
 ```
@@ -463,17 +482,21 @@ uv run pytest tests/unit/ -n auto -v
 ## Important Assumptions Tagged in Code
 
 **Critical Assumptions** (require verification):
-1. **Parser Availability**: At least one parser must be registered per format ([router.py:49](src/data_ingestor/pipeline/router.py:49))
-2. **Memory Management**: Large PDFs can exhaust memory, must process page-by-page ([pdf_parser.py:43](src/data_ingestor/parsers/pdf_parser.py:43))
+1. **Parser Availability**: At least one parser must be registered per format
+   ([router.py](src/data_ingestor/pipeline/router.py))
+2. **Memory Management**: Large PDFs can exhaust memory; `PyMuPDFParser` reads page by page
+   ([pdf_parser.py](src/data_ingestor/parsers/pdf_parser.py))
 3. **File Race Conditions**: Files may be deleted between validation and processing
 4. **Token Counting**: Must match target LLM encoding (tiktoken for cl100k_base for the token and by-title
    chunkers; the Hugging Face tokenizer named by `chunk_tokenizer` for `HybridDocumentChunker`)
 5. **External Resources**: Files may be corrupted, encrypted, or network unavailable
 
 **Assumptions** (validation recommended):
-1. **Font Size Heuristics**: May misclassify headers based on font size ([pdf_parser.py:90](src/data_ingestor/parsers/pdf_parser.py:90))
+1. **Font Size Heuristics**: May misclassify headers based on font size
+   (`PyMuPDFParser._classify_text_block`)
 2. **Hash Deduplication**: SHA-256 hash sufficient for most use cases
-3. **Sentence Splitting**: Simple period split adequate (should use proper tokenizer)
+3. **Sentence Splitting**: The token and by-title chunkers split oversized text with a regular expression
+   (`chunking/packing.py`), not a sentence tokenizer
 
 **Edge Cases** (optional improvements):
 1. **Password-Protected PDFs**: Require special handling
@@ -489,8 +512,9 @@ uv run pytest tests/unit/ -n auto -v
   `transformers` can take security fixes. Remove the override once surya-ocr raises its cap.
 
 ### Input Validation
-- All user inputs validated via Pydantic models
-- File path validation prevents directory traversal
+- Document store records, settings and chunk sets are validated with Pydantic models
+- A chunk set is named by its `document_id`, which must be a UUID, so it cannot name a path outside the output
+  directory
 - No hardcoded credentials (uses environment variables)
 
 ### Security Requirements (MANDATORY)
@@ -524,53 +548,37 @@ Before committing ANY changes, ensure:
 
 ### Settings
 Configuration via Pydantic Settings:
-- Environment variables from `.env` file
-- Per-parser configuration dictionaries
-- Default values for chunk sizes, overlap, etc.
+- Environment variables with the `DATA_INGESTOR_` prefix, or a `.env` file
+- docling-serve, document store, chunk tokenizer, token cap and output directory settings
 
 ### Parser Configuration
-Each parser accepts optional config dict:
+Each parser accepts an optional config dict. The parsers read `max_file_size_mb` and `priority` from it, and
+Marker also `max_pages`:
+
 ```python
-marker_config = {
-    "languages": ["en", "es", "fr"],
-    "force_ocr": False,
-    "use_llm": False,
-}
-marker_parser = MarkerParser(marker_config)
+marker_parser = MarkerParser({"max_file_size_mb": 500})
 ```
+
+Marker's LLM mode is set by environment variables (`MARKER_USE_LLM`, `MARKER_LLM_BASE_URL`), not by this dict.
 
 ## Known Issues and Limitations
 
-### Phase 1 (Current)
-- Only PDF parsing fully implemented
-- DOCX, HTML, Video, Audio parsers planned for Phase 2
-- Marker parser requires GPU for optimal performance (25 pages/sec)
-- CPU fallback available but slower (2-3 pages/sec)
-
-### Intelligent OCR System (Phase 2)
-- Not yet implemented (see [docs/INTELLIGENT_OCR_SYSTEM.md](docs/INTELLIGENT_OCR_SYSTEM.md))
-- Will provide ~5x average speedup vs blanket OCR
-- Pre-flight analysis, intelligent routing, quality validation
-
-### Docling Integration (Phase 2)
-- Office format support (XLSX, PPTX, DOCX) planned
-- 97.9% table accuracy with TableFormer
-- MIT license (commercial-friendly)
+See section 4 of [docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md). In short:
+- `chunk` cannot take sources without page numbers (DOCX, HTML, plain text)
+- `process` takes PDF only
+- There is no DoclingDOM reader, trust scoring or audio support
 
 ## Project-Specific Notes
 
 ### GPU Configuration
-Marker parser benefits significantly from GPU acceleration:
-- **With GPU**: 25 pages/sec
-- **CPU Only**: 2-3 pages/sec
-- Force CPU mode: `export CUDA_VISIBLE_DEVICES=""`
-- Auto-detects GPU availability
+Marker uses a GPU when one is present:
+- Force CPU mode: `export TORCH_DEVICE=cpu`
 
 ### Benchmark Dataset Setup
-DocLayNet dataset (Phase 1b baseline):
-- 81,471 documents in `data/benchmarks/DocLayNet/`
-- Ground truth COCO annotations in `data/benchmarks/DocLayNet/COCO/`
-- Configuration in `data/benchmarks/config.yaml`
+DocLayNet dataset:
+- Unpack `DocLayNet_core.zip` (`COCO/`, `PNG/`) and `DocLayNet_extra.zip` (`PDF/`, `JSON/`) into
+  `data/benchmarks/DocLayNet/`
+- Copy `data/benchmarks/config.example.yaml` to `data/benchmarks/config.yaml`
 - See [docs/PERFORMANCE_BENCHMARKING_GUIDE.md](docs/PERFORMANCE_BENCHMARKING_GUIDE.md) for setup
 
 ### Python Version
@@ -584,11 +592,9 @@ Requires Python 3.11 or 3.12 (specified in pyproject.toml):
 > **Reference**: Complete documentation in `docs/` directory
 
 ### Key Documentation
-- [Project Plan](docs/PROJECT_PLAN.md) - Comprehensive roadmap and requirements
+- [Project Plan](docs/PROJECT_PLAN.md) - Role, limits and roadmap of the Chunk stage
+- [Chunk Set Format](docs/CHUNK_SET_FORMAT.md) - The file the `chunk` command writes
 - [Performance Benchmarking Guide](docs/PERFORMANCE_BENCHMARKING_GUIDE.md) - Evaluation framework
-- [Intelligent OCR System](docs/INTELLIGENT_OCR_SYSTEM.md) - Phase 2 routing system
-- [Docling Integration](docs/DOCLING_INTEGRATION.md) - Office format support
-- [Multimodal RAG Roadmap](docs/MULTIMODAL_RAG_ROADMAP.md) - Future multimodal features
 
 ### External References
 - [Marker GitHub](https://github.com/VikParuchuri/marker) - Advanced PDF parser
@@ -598,6 +604,6 @@ Requires Python 3.11 or 3.12 (specified in pyproject.toml):
 
 ---
 
-**Last Updated**: 2025-11-05
-**Current Phase**: Phase 1b - Performance Benchmarking & Baseline Establishment
-**Next Milestone**: Intelligent OCR System (Phase 2)
+**Last Updated**: 2026-12-25
+**Current Phase**: Chunk stage
+**Next Milestone**: see the roadmap in docs/PROJECT_PLAN.md

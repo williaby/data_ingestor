@@ -1,5 +1,9 @@
 # OpenRouter Rate Limiting Implementation
 
+> **Out of date. Do not follow this document.** Marker's LLM mode now uses only a server on the same machine. With
+> `MARKER_USE_LLM=true` and any other `MARKER_LLM_BASE_URL`, such as OpenRouter, Marker is not used. Do not send
+> the documents this project handles to a hosted service. Use [the README](../README.md) instead.
+
 ## Overview
 
 This document describes the rate limiting implementation for OpenRouter API calls in the Data Ingestor project, specifically for Marker's LLM-enhanced PDF processing.

@@ -1,5 +1,8 @@
 # Architecture Update Summary
 
+> **Superseded.** This records decisions for an earlier multi-format product. See
+> [PROJECT_PLAN.md](PROJECT_PLAN.md).
+
 **Document**: Summary of architectural decisions and enhancements
 **Date**: 2025-11-03
 **Author**: Byron Williams

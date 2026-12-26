@@ -1,5 +1,7 @@
 # Project Review and Analysis
 
+> **Superseded.** A review of the earlier project, dated 2025-11-03. See [PROJECT_PLAN.md](PROJECT_PLAN.md).
+
 **Author:** Gemini
 **Date:** 2025-11-03
 

@@ -1,5 +1,8 @@
 # Day 8: Baseline Execution Workflow
 
+> **Superseded. These steps cannot be run.** The scripts and the ReadOC and PubTables benchmarks they use were
+> never built. See [PERFORMANCE_BENCHMARKING_GUIDE.md](PERFORMANCE_BENCHMARKING_GUIDE.md).
+
 **Phase**: 1.5 - Performance Benchmarking & Baseline Establishment
 **Date**: 2025-11-04
 **Status**: Ready for Execution

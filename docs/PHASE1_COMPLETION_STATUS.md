@@ -1,5 +1,8 @@
 # Phase 1 & 1b Completion Status
 
+> **Superseded.** A status snapshot from 2025-11-12. Its figures are out of date. See
+> [PROJECT_PLAN.md](PROJECT_PLAN.md).
+
 **Date**: 2025-11-12
 **Status**: Partially Complete - Core Infrastructure Ready
 

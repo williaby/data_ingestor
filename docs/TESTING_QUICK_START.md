@@ -1,5 +1,8 @@
 # Testing Quick Start Guide
 
+> **Partly out of date.** Test counts and timings are from 2025. The `ci.yml` workflow does not install Marker, so it
+> does not run the tests that need it. Run `make help` for the current test targets.
+
 ## ✅ What You Asked For
 
 **Question**: "Is there a way to test the test_cli_integration.py without needing marker to make sure we have the code correct? Then during PRs to main we would test with marker?"

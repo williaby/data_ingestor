@@ -1,5 +1,9 @@
 # Marker LLM Integration with Zen MCP OpenRouter
 
+> **Out of date. Do not follow this document.** Marker's LLM mode now uses only a server on the same machine. With
+> `MARKER_USE_LLM=true` and any other `MARKER_LLM_BASE_URL`, such as OpenRouter, Marker is not used. Do not send
+> the documents this project handles to a hosted service. Use [the README](../README.md) instead.
+
 ## Document Scope
 
 **IMPORTANT**: This integration applies to **PDF documents only**, where Marker serves as the primary parser with intelligent OCR routing.
