@@ -8,7 +8,7 @@ import unicodedata
 from collections import Counter
 from contextlib import closing
 from functools import lru_cache
-from itertools import chain
+from itertools import chain, groupby
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlparse
@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 import fitz  # PyMuPDF  # type: ignore[import-untyped]
 
 from data_ingestor.core.base import BaseParser
-from data_ingestor.core.exceptions import ParserError
+from data_ingestor.core.exceptions import ConversionError, ParserError
 from data_ingestor.core.models import (
     Document,
     DocumentElement,
@@ -31,6 +31,7 @@ from data_ingestor.utils.llm_endpoint import (
     proxy_applies,
     require_local_llm_endpoint,
 )
+from data_ingestor.utils.pdf_forms import read_form_values
 
 # #CRITICAL: Privacy: ONNX Runtime, which Marker loads, reports usage to Microsoft as soon as it is
 # imported. This has to be set before that import; a value the operator chose is kept.
@@ -695,6 +696,33 @@ def _ocr_server_exposure() -> str | None:
     return None
 
 
+def _form_value_elements(path: Path) -> list[DocumentElement]:
+    """Elements listing a PDF's filled form values, under a heading for each page.
+
+    Raises:
+        ConversionError: If a field that holds a value cannot be read
+    """
+    elements: list[DocumentElement] = []
+    for page_number, on_page in groupby(read_form_values(path), key=lambda value: value.page):
+        heading = ElementMetadata(page_number=page_number, category_depth=1, extra={"from_form_fields": True})
+        elements.append(
+            DocumentElement(
+                element_type=ElementType.HEADING,
+                content=f"Form field values (page {page_number})",
+                metadata=heading,
+            ),
+        )
+        elements += [
+            DocumentElement(
+                element_type=ElementType.PARAGRAPH,
+                content=f"{field.label}: {field.value}",
+                metadata=ElementMetadata(page_number=page_number, extra={"from_form_fields": True}),
+            )
+            for field in on_page
+        ]
+    return elements
+
+
 class _UnavailableOcrModel:
     """Stands in for Marker's OCR model, which sends page images to a server.
 
@@ -1052,6 +1080,16 @@ class MarkerParser(BaseParser):
                 warnings.append(server_notice)
             with closing(_open_pdf(document.source_path)) as pdf_doc:
                 _report_gaps(pdf_doc, elements, enhanced_metadata, warnings)
+            # #CRITICAL: Data Integrity: Marker reads no field drawings, so every typed value would be lost.
+            # Added after the gap report, which has to describe what Marker itself read, and only to a result
+            # that has something: an empty one makes the router try a parser that may read the pages
+            # #VERIFY: tests/unit/test_pdf_forms.py::test_marker_keeps_its_result_and_adds_the_form_values
+            if elements:
+                try:
+                    elements += _form_value_elements(Path(document.source_path))
+                except ConversionError:
+                    enhanced_metadata["form_values_unread"] = True
+                    warnings.append("A filled form field could not be read: typed values may be missing")
 
             processing_time = time.time() - start_time
             logger.info(f"Marker processing completed in {processing_time:.2f}s")
