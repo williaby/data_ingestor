@@ -295,6 +295,12 @@ def _once(row: str) -> str:
     return "| " + " | ".join([label, *[""] * (len(cells) - 1)]) + " |"
 
 
+def _may_head(cells: list[TableCell], texts: list[str]) -> bool:
+    """Whether a row of several texts may head the rows under it: a cell marked as a heading, or no number."""
+    marked = any(cell.row_section or cell.column_header for cell in cells)
+    return marked or (bool(texts) and not any(char.isdigit() for text in texts for char in text))
+
+
 def _group_rows(table: TableData, rows: list[str]) -> list[list[str]]:
     """For each data row of a table, the group rows ("2023") that a part starting at that row must repeat.
 
@@ -315,11 +321,7 @@ def _group_rows(table: TableData, rows: list[str]) -> list[list[str]]:
         texts = [text for text in _cells(line) if text]
         alone = next(iter(filled.values())) if len(filled) == 1 and len(set(texts)) == 1 else None
         is_group_row = alone is not None and table.num_cols > 1 and _heads_group(*alone)
-        heading = (
-            alone is not None
-            or any(cell.row_section or cell.column_header for cell, _ in filled.values())
-            or (bool(texts) and not any(char.isdigit() for text in texts for char in text))
-        )
+        heading = alone is not None or _may_head([cell for cell, _ in filled.values()], texts)
         if heading and not (is_group_row and after_group_row):
             group = []
         above.append(group)
@@ -419,15 +421,7 @@ class _LosslessChunker(HybridChunker):
             # docling-core takes every line after the header for a row, so it would split the table by columns
             # (keeping only the first) to fit a long footnote. It gets the table alone.
             table = doc_chunk.model_copy(update={"text": "\n".join([*before, header, separator, *rows])})
-            # Group rows are repeated only where every row still fits beside the header and the longest of them
-            groups = _group_rows(items[0].data, rows)
-            sizes = [self.tokenizer.count_tokens("".join(f"{line}\n" for line in group)) for group in groups]
-            share = available_length // _GROUP_SHARE
-            groups = [group if size <= share else [] for group, size in zip(groups, sizes, strict=True)]
-            room = available_length - max((size for size in sizes if size <= share), default=0)
-            # Counted with the newline, as docling-core does: over the budget it would split the table by columns
-            if any(self.tokenizer.count_tokens(f"{prefix}{row}\n") > room for row in rows):
-                groups, room = [[]] * len(rows), available_length
+            groups, room = self._groups_that_fit(items[0].data, rows, prefix, available_length)
             parts = super().segment(table, room, doc_serializer)
             if any(groups):
                 parts = _repeat_group_rows(parts, separator, groups)
@@ -444,6 +438,27 @@ class _LosslessChunker(HybridChunker):
                 labels, value = "", line
             pieces += self._pack([value], available_length, prefix=labels)
         return [part.rstrip("\n") for part in self._pack([piece + "\n" for piece in pieces], available_length)]
+
+    def _groups_that_fit(
+        self,
+        table: TableData,
+        rows: list[str],
+        prefix: str,
+        available_length: int,
+    ) -> tuple[list[list[str]], int]:
+        """The group rows a part starting at each row repeats, and the room that leaves for the table.
+
+        Group rows are repeated only where every row still fits beside the header and the longest of them.
+        """
+        groups = _group_rows(table, rows)
+        sizes = [self.tokenizer.count_tokens("".join(f"{line}\n" for line in group)) for group in groups]
+        share = available_length // _GROUP_SHARE
+        groups = [group if size <= share else [] for group, size in zip(groups, sizes, strict=True)]
+        room = available_length - max((size for size in sizes if size <= share), default=0)
+        # Counted with the newline, as docling-core does: over the budget it would split the table by columns
+        if any(self.tokenizer.count_tokens(f"{prefix}{row}\n") > room for row in rows):
+            return [[]] * len(rows), available_length
+        return groups, room
 
     def _with_notes(self, parts: list[str], after: list[str], available_length: int) -> list[str]:
         """Add the lines that follow a table to its parts: to the last one if they fit, else after it."""
