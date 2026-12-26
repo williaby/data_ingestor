@@ -3,6 +3,8 @@
 import ipaddress
 from urllib.parse import urlparse
 
+import httpx
+
 from data_ingestor.core.exceptions import ConfigurationError
 
 
@@ -10,24 +12,39 @@ def is_loopback_url(url: str | None) -> bool:
     """True only for http(s) URLs whose host is literally localhost or a loopback address.
 
     Hostnames are never resolved: a name that merely points at a local address today could
-    point elsewhere tomorrow. Userinfo tricks such as ``http://127.0.0.1@host`` are judged by
-    the real host, which is what ``urlparse`` returns as ``hostname``.
+    point elsewhere tomorrow. HTTP clients do not all split a URL as ``urlparse`` does (requests
+    takes a backslash to end the host), so a URL with a backslash, whitespace, a control
+    character, userinfo or a zone id is refused: none is needed for a local endpoint.
     """
-    if not url:
+    if not url or "\\" in url or any(char.isspace() or not char.isprintable() for char in url):
         return False
     try:
         parsed = urlparse(url)
         host = parsed.hostname
     except ValueError:
         return False
-    if parsed.scheme not in {"http", "https"} or not host:
+    if parsed.scheme not in {"http", "https"} or not host or "@" in parsed.netloc or "%" in host:
         return False
     if host == "localhost":
         return True
     try:
-        return ipaddress.ip_address(host).is_loopback
+        address = ipaddress.ip_address(host)
     except ValueError:
         return False
+    # An IPv4-mapped address is loopback to some Python releases only
+    return address.is_loopback and getattr(address, "ipv4_mapped", None) is None
+
+
+def local_http_client() -> httpx.Client:
+    """A client for a server on this machine: it takes no proxy and follows no redirect.
+
+    HTTP clients send even loopback requests to a proxy named in the environment or the system settings.
+
+    # #CRITICAL: Privacy: requests to the model carry page text, page images and the API key
+    # #VERIFY: tests/unit/test_marker_llm_guard.py::test_a_proxy_in_the_environment_does_not_get_the_requests
+    """
+    # With its own transport httpx mounts no proxy, and the transport still reads SSL_CERT_FILE
+    return httpx.Client(transport=httpx.HTTPTransport(), follow_redirects=False)
 
 
 def require_local_llm_endpoint(url: str | None) -> None:
@@ -39,7 +56,7 @@ def require_local_llm_endpoint(url: str | None) -> None:
     Raises:
         ConfigurationError: If the endpoint is unset or not loopback
     """
-    if not is_loopback_url(url):
+    if not url or not is_loopback_url(url):
         msg = (
             "Marker LLM mode is enabled but MARKER_LLM_BASE_URL is unset or not a local endpoint. "
             "Document text must not leave this machine: point it at a loopback address "

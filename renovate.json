@@ -164,6 +164,14 @@
       "prPriority": 5
     },
     {
+      "description": "pymupdf and pymupdf4llm 2.x need a parser migration first; pymupdf4llm 2.x on PyPI has no code",
+      "matchPackageNames": [
+        "pymupdf",
+        "pymupdf4llm"
+      ],
+      "allowedVersions": "<2"
+    },
+    {
       "description": "Security tooling - always update",
       "matchPackageNames": [
         "bandit",

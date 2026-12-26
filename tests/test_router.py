@@ -316,6 +316,10 @@ class TestDocumentRouting:
 
         assert doc.status == ProcessingStatus.FAILED
         assert "all" in str(exc_info.value.message).lower()
+        assert exc_info.value.parser_name == "all"
+        errors = exc_info.value.details["errors"]
+        assert [error.split(":")[0] for error in errors] == ["Parser1", "Parser2"]
+        assert all(len(error.split(":", 1)[1].strip()) > 0 for error in errors)
 
     def test_route_document_validation_failure(
         self,

@@ -771,6 +771,34 @@ def test_a_stored_set_that_cannot_be_read_does_not_stop_the_document_being_chunk
     assert load(out, doc["id"])["title"] == ("Renamed" if converts else "Synthetic Operating Agreement")
 
 
+def test_a_stored_set_that_is_read_on_a_second_try_is_reported_by_what_was_done(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+) -> None:
+    out = tmp_path / "out"
+    doc = make_document(updated_at=T0, is_confidential=False)
+    use_api(monkeypatch, FakeDocumentsApi([doc]))
+    assert run(out).exit_code == 0
+    read = chunk_set_module._read_json
+    faults = [PermissionError(13, "synthetic")]
+
+    def unreadable_once(path: Path) -> object:
+        if faults:
+            raise faults.pop()
+        return read(path)
+
+    monkeypatch.setattr(chunk_set_module, "_read_json", unreadable_once)
+    doc["is_confidential"] = True
+    pipeline.errors[doc["id"]] = ConversionError("synthetic conversion failure")
+
+    result = run(out)
+
+    assert "its stored text was out of date and was removed" in result.output
+    assert "could not be brought up to date" not in result.output
+
+
 # --- documents that can never be chunked -----------------------------------------------
 
 NO_PAGES = "the document has no pages"

@@ -281,6 +281,7 @@ class _Sync:
             logger.warning("Stored set of %s not brought up to date: %s", document_id, type(exc).__name__)
             self._behind.add(document_id)
             return
+        self._behind.discard(document_id)
         if dropped:
             self._dropped.add(document_id)
 
@@ -384,6 +385,7 @@ class _Sync:
         """Report a document that can never be chunked, removing any out-of-date stored text."""
         if drop_stale_chunk_text(document_id, fields, self._output_dir, file_mode=self._file_mode):
             self._dropped.add(document_id)
+        self._behind.discard(document_id)
         logger.info("Unsupported %s", document_id)
         self._report.unsupported.append((document_id, f"{why}{self._note(document_id)}"))
 

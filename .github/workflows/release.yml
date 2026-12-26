@@ -11,16 +11,19 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  issues: write
-  pull-requests: write
-  id-token: write
+  contents: read
 
 jobs:
   release:
     name: Semantic Release
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # Semantic release pushes the version commit and tag, creates the release and comments on issues.
+    # No id-token: publishing to PyPI happens in its own job.
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
     # Skip release if commit message contains [skip ci] or [skip release]
     if: |
       !contains(github.event.head_commit.message, '[skip ci]') &&
