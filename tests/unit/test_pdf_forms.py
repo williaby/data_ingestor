@@ -195,6 +195,15 @@ def test_a_field_a_viewer_does_not_show_is_not_listed(tmp_path: Path, edit: _Edi
     assert _listed(_form(tmp_path / "form.pdf", edit=edit)) == []
 
 
+def test_an_off_layer_stays_off_whatever_else_it_holds(tmp_path: Path) -> None:
+    def add_to_layer(document: Any, xref: int) -> None:
+        layer = document.add_ocg("made-up layer", on=False)
+        document.xref_set_key(layer, "OCGs", "[]")
+        document.xref_set_key(xref, "OC", f"{layer} 0 R")
+
+    assert _listed(_form(tmp_path / "form.pdf", edit=add_to_layer)) == []
+
+
 @pytest.mark.parametrize("on", [True, False])
 def test_a_field_on_a_layer_that_is_off_is_not_listed(tmp_path: Path, on: bool) -> None:
     def add_to_layer(document: Any, xref: int) -> None:
@@ -581,6 +590,37 @@ def test_the_selected_place_tells_apart_choices_with_one_export_value(tmp_path: 
     )
 
     assert _listed(path) == [(1, "wages", "Single")]
+
+
+def test_each_selected_choice_keeps_its_own_words(tmp_path: Path) -> None:
+    def select_both(document: Any, xref: int) -> None:
+        document.xref_set_key(xref, "Opt", "[[(x)(First)][(x)(Second)]]")
+        document.xref_set_key(xref, "V", "[(x)(x)]")
+        document.xref_set_key(xref, "I", "[0 1]")
+
+    path = _form(
+        tmp_path / "form.pdf",
+        "x",
+        kind=pymupdf.PDF_WIDGET_TYPE_LISTBOX,
+        choice_values=["x"],
+        edit=select_both,
+    )
+
+    assert _listed(path) == [(1, "wages", "First; Second")]
+
+
+def test_a_radio_field_is_listed_once_when_only_some_buttons_have_drawings(tmp_path: Path) -> None:
+    keys = [{}, {"AP": "<< /N << /Joint null /Off null >> >>", "AS": "/Off"}]
+    path = _boxes(tmp_path / "mixed.pdf", keys, V="/Joint", Ff=str(1 << 15))
+
+    assert _listed(path) == [(1, "status", "selected (Joint)")]
+
+
+def test_named_radio_fields_under_one_section_are_all_listed(tmp_path: Path) -> None:
+    keys = [{"T": f"({name})", "Ff": str(1 << 15), "V": "/Yes"} for name in ("a", "b")]
+    path = _boxes(tmp_path / "named.pdf", keys)
+
+    assert [value.label for value in read_form_values(path)] == ["status.a", "status.b"]
 
 
 def test_a_state_name_that_is_not_utf_8_is_read_as_latin_text(tmp_path: Path) -> None:

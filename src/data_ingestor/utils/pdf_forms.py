@@ -176,7 +176,8 @@ def _hidden(pdf: Any, widget: Any) -> bool:
     layer = mupdf.pdf_dict_gets(widget, "OC")
     members = mupdf.pdf_dict_gets(layer, "OCGs")
     if (
-        mupdf.pdf_is_array(members)
+        mupdf.pdf_to_name(mupdf.pdf_dict_gets(layer, "Type")) == "OCMD"
+        and mupdf.pdf_is_array(members)
         and not mupdf.pdf_array_len(members)
         and mupdf.pdf_is_null(mupdf.pdf_dict_gets(layer, "VE"))
     ):
@@ -245,15 +246,19 @@ def _stored_tick(widget: Any, flags: int, listed_groups: set[int]) -> tuple[Any,
     states = _on_states(widget)
     if state in ("", "Off") or (states and state not in states):
         return widget, ""  # not ticked, or another button of the group is
-    if states or not flags & _RADIO:
+    if not flags & _RADIO:
         return widget, state
-    # A radio group with no drawing to say which button is chosen is listed once, by the group
+    # With no button drawn ticked, a radio field is listed once. A widget with a name of its own is its own
+    # field; one without belongs to its parent's
     parent = mupdf.pdf_dict_gets(widget, "Parent")
-    group = mupdf.pdf_to_num(parent) or mupdf.pdf_to_num(widget)
-    if group in listed_groups:
+    grouped = mupdf.pdf_is_dict(parent) and not mupdf.pdf_is_string(mupdf.pdf_dict_gets(widget, "T"))
+    field = parent if grouped else widget
+    number = mupdf.pdf_to_num(field)
+    if number in listed_groups:
         return widget, ""
-    listed_groups.add(group)
-    return parent if mupdf.pdf_is_dict(parent) else widget, state
+    listed_groups.add(number)
+    # A button with drawings is described by its own tooltip; one without can only be described by its field
+    return widget if states else field, state
 
 
 def _buttons(widget: Any) -> list[Any]:
@@ -292,16 +297,24 @@ def _texts(widget: Any, kind: str) -> list[str]:
     if kind != "Ch":
         return texts
     options = mupdf.pdf_dict_gets_inheritable(widget, "Opt")
-    # Where two choices export the same value, the places listed as selected say which is meant
+    choices = [_choice(mupdf.pdf_array_get(options, i)) for i in range(mupdf.pdf_array_len(options))]
+    # Where two choices export the same value, the places listed as selected say which are meant
     selected = mupdf.pdf_dict_gets_inheritable(widget, "I")
     places = [mupdf.pdf_to_int(mupdf.pdf_array_get(selected, i)) for i in range(mupdf.pdf_array_len(selected))]
-    labels: dict[str, str] = {}
-    for index in [*range(mupdf.pdf_array_len(options)), *places]:
-        option = mupdf.pdf_array_get(options, index)
-        if mupdf.pdf_is_array(option) and mupdf.pdf_array_len(option) == 2:
-            export = mupdf.pdf_to_text_string(mupdf.pdf_array_get(option, 0))
-            labels[export] = mupdf.pdf_to_text_string(mupdf.pdf_array_get(option, 1)) or export
+    picked = [choices[place] for place in places if 0 <= place < len(choices)]
+    if sorted(export for export, _ in picked) == sorted(texts):
+        return [label for _, label in picked]
+    labels = dict(choices)
     return [labels.get(text, text) for text in texts]
+
+
+def _choice(option: Any) -> tuple[str, str]:
+    """A choice's export value and the words shown for it."""
+    if mupdf.pdf_is_array(option) and mupdf.pdf_array_len(option) == 2:
+        export = mupdf.pdf_to_text_string(mupdf.pdf_array_get(option, 0))
+        return export, mupdf.pdf_to_text_string(mupdf.pdf_array_get(option, 1)) or export
+    text = mupdf.pdf_to_text_string(option)
+    return text, text
 
 
 def _on_states(widget: Any) -> list[str]:
