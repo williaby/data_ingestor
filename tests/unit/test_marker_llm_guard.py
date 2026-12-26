@@ -1,5 +1,6 @@
 """Marker LLM mode must not be able to send document text off the machine."""
 
+import contextlib
 import importlib
 import os
 import subprocess
@@ -360,20 +361,28 @@ def _marker_parse(
         ([{"made": "up"}, {}], True, "1 of 2"),
         ([{"made": "up"}], True, None),
         ([], True, None),  # a document with nothing to ask about
+        ([OSError("made-up: no client"), {}], False, "2 of 2"),  # raised before the request was sent
     ],
 )
 def test_requests_that_got_no_answer_are_reported(
     local_service: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    replies: list[dict[str, str]],
+    replies: list[dict[str, str] | OSError],
     enhanced: bool,
     unanswered: str | None,
 ) -> None:
     """Marker's service answers {} for a failed request and the conversion goes on."""
     remaining = list(replies)
+
     # What Marker's own service does: it returns the reply, or {} after logging the error
-    monkeypatch.setattr(local_service.OpenAIService, "__call__", lambda _self: remaining.pop(0), raising=False)
+    def answer(_self: object) -> dict[str, str]:
+        reply = remaining.pop(0)
+        if isinstance(reply, OSError):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(local_service.OpenAIService, "__call__", answer, raising=False)
 
     def convert(config: dict) -> None:
         service = local_service.LocalOpenAIService()
@@ -381,7 +390,8 @@ def test_requests_that_got_no_answer_are_reported(
             if hasattr(service, name):
                 setattr(service, name, value)
         for _reply in replies:
-            service()
+            with contextlib.suppress(OSError):  # as Marker's processors do
+                service()
 
     _models, result = _marker_parse(monkeypatch, tmp_path, None, "127.0.0.1", llm="on", on_convert=convert)
 

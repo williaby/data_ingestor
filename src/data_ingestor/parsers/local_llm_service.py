@@ -28,9 +28,12 @@ class LocalOpenAIService(OpenAIService):  # type: ignore[misc,unused-ignore]
         # timeout or a reply it cannot read. It returns an empty answer and goes on without that correction
         # #VERIFY: tests/unit/test_marker_llm_guard.py::test_requests_that_got_no_answer_are_reported
         """
-        response = super().__call__(*args, **kwargs)
-        if self.request_counts is not None:
-            self.request_counts["answered" if response else "failed"] += 1
+        response = None
+        try:
+            response = super().__call__(*args, **kwargs)
+        finally:  # it also raises, before sending, for a client it cannot build; Marker catches that too
+            if self.request_counts is not None:
+                self.request_counts["answered" if response else "failed"] += 1
         return response
 
     def get_client(self) -> "openai.OpenAI":

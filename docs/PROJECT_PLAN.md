@@ -78,6 +78,9 @@ this role and are not on the Chunk path. Whether they stay is not decided here.
 
 ### Input
 
+- A document store run of more than 200 documents reads the listing in pages. If one document is deleted and
+  another created between two page requests, one document can be left out without a message. A later run without
+  `--updated-since` picks it up.
 - DOCX, HTML and plain text give no page numbers, so they cannot be chunked.
 - A dynamic XFA form cannot be chunked: its pages only say to open it in another viewer.
 - A tick or selection that is only a drawn shape, with no form field, is not listed with the field values.
