@@ -57,9 +57,9 @@ marks the document confidential unless `--not-confidential` is given. A conversi
 partial is not written.
 
 Values filled into a PDF's form fields are listed as `label: value` under `Form field values (page N)`, after the
-converted text, so a value the converter also read appears twice. Fields a viewer does not show and passwords are left
-out. A dynamic XFA form is not chunked. A chunk set written by an earlier version lacks these values until the document
-is chunked again, so run once without `--updated-since`.
+converted text, so a value the converter also read appears twice. The list leaves out passwords and fields a viewer does
+not show; the converted text itself is not filtered. A dynamic XFA form is not chunked. A chunk set written by an
+earlier version lacks these values until the document is chunked again, so run once without `--updated-since`.
 
 With `--from-llc-manager`:
 

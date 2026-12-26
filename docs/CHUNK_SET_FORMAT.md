@@ -103,7 +103,7 @@ The third case is when the file, entity or confidentiality flag has changed, or 
 whether or not the document can be chunked again. In such a set `sha256` can be of a file that was never converted.
 The empty set is written as soon as a run sees this, before the new text is converted, so a reader can see it for a
 document that is chunked again later in the same run. It stays if the conversion fails, or if the document can no
-longer be chunked because it has no page numbers (for example a PDF replaced by a Word file).
+longer be chunked because it has no page numbers (for example a PDF replaced by a Word file) or is a dynamic XFA form.
 
 **A reader must** remove everything it has indexed or cached for that `document_id`: text, vectors and metadata.
 Decide this from the empty chunk list, not from `consent_on_file`. It can be true on an empty set, and it is false
