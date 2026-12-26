@@ -3,6 +3,7 @@
 import importlib.util
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import fitz  # PyMuPDF  # type: ignore[import-untyped]
@@ -12,6 +13,7 @@ from data_ingestor.chunking import TokenChunker
 from data_ingestor.core.base import BaseParser
 from data_ingestor.core.exceptions import ParserError
 from data_ingestor.core.models import Document, DocumentElement, DocumentFormat, ElementType, ProcessingStatus
+from data_ingestor.parsers import pymupdf4llm_fixes
 from data_ingestor.parsers.pdf_parser import MarkerParser, PyMuPDF4LLMParser, PyMuPDFParser
 from data_ingestor.parsers.pymupdf4llm_fixes import HYPHEN_MARK
 from data_ingestor.pipeline.router import DocumentRouter
@@ -1939,6 +1941,29 @@ def _write_ruled_table(path: Path, *, merged: bool) -> None:
     pdf.close()
 
 
+def _write_runs(path: Path, lines: list[list[tuple]], strike: str = "") -> None:
+    """One page of lines, each made of pieces set end to end: (text, font, size, rise, gap, colour).
+
+    The last three default to 0, 0 and black. A line is drawn through the piece that reads ``strike``.
+    """
+    pdf = fitz.open()
+    page = pdf.new_page()
+    for number, pieces in enumerate(lines):
+        x = 72.0
+        for piece in pieces:
+            text, font, size, rise, gap, colour = (*piece, 0, 0, (0, 0, 0))[:6]
+            face = fitz.Font(font)
+            writer = fitz.TextWriter(page.rect, color=colour)
+            end = x + gap + face.text_length(text, fontsize=size)
+            writer.append((x + gap, 100 + 40 * number - rise), text, font=face, fontsize=size)
+            writer.write_text(page)
+            if text == strike:  # short of the end, so that the next piece is not read as struck too
+                page.draw_line((x + gap, 96 + 40 * number), (end - 1, 96 + 40 * number))
+            x = end
+    pdf.save(path)
+    pdf.close()
+
+
 def _parsed_text(path: Path, parser: BaseParser | None = None) -> str:
     result = (parser or PyMuPDF4LLMParser()).parse(Document(source_path=str(path), format=DocumentFormat.PDF))
     assert result.success is True, result.error_message
@@ -1947,6 +1972,99 @@ def _parsed_text(path: Path, parser: BaseParser | None = None) -> str:
 
 class TestPyMuPDF4LLMSaysWhatThePageSays:
     """Values the default parser used to change or lose."""
+
+    @pytest.mark.parametrize(
+        ("pieces", "kept"),
+        [
+            ([("Pay $500", "helv", 11), ("1", "helv", 6), (".", "helv", 11)], "$500 1."),
+            ([("Balance due: $500.", "helv", 11), ("2", "helv", 6), (" See note.", "helv", 11)], "$500. 2 See"),
+            ([("On lines 12,", "helv", 11), ("3", "helv", 6)], "12, 3"),
+            ([("Account", "helv", 11), (" ", "helv", 3.5), ("holder", "hebo", 11)], "Account **holder**"),
+            ([("Cost (500)", "helv", 11), ("2", "helv", 6)], "(500) 2"),
+            ([("Total for the year ", "helv", 11), ("*", "helv", 8), ("500 estimated", "helv", 11)], "- 500"),
+        ],
+        ids=["note-then-period", "period-then-note", "comma-then-note", "tiny-space", "note-after-a-bracket", "star"],
+    )
+    def test_a_note_number_or_a_small_space_is_not_closed_up(
+        self,
+        tmp_path: Path,
+        pieces: list[tuple],
+        kept: str,
+    ) -> None:
+        _write_runs(tmp_path / "apart.pdf", [pieces])
+
+        assert kept in _parsed_text(tmp_path / "apart.pdf")
+
+    @pytest.mark.parametrize(
+        ("left", "right"),
+        [
+            (" \u05d0\u05d1", "\u05d2\u05d3"),
+            (" \u0627\u0628", "\u062c\u062f"),
+            ("\u0661 ", "\u0662"),
+            ("Total", "\ufffd500"),
+        ],
+        ids=["hebrew", "arabic", "arabic-digits", "unmapped-glyph"],
+    )
+    def test_spans_with_an_edge_that_cannot_be_read_are_left_as_they_are(self, left: str, right: str) -> None:
+        """A space may be there unseen: at the far end of right-to-left text, or as a glyph with no character.
+
+        A drawn page cannot make either: PyMuPDF puts each space in a span of its own.
+        """
+        spans = [
+            {
+                "flags": 0,
+                "char_flags": 0,
+                "color": 0,
+                "block": 0,
+                "line": 0,
+                "font": "F",
+                "size": 10.0,
+                "text": text,
+                "bbox": fitz.Rect(x, 90, x + 10, 102),
+                "origin": (x, 100),
+            }
+            for text, x in ((left, 10), (right, 20))
+        ]
+
+        pymupdf4llm_fixes._join_touching(SimpleNamespace(extractDICT=lambda: {"blocks": []}), [[None, spans]])
+
+        assert spans[1]["text"] == right
+
+    @pytest.mark.parametrize(("render_mode", "offsets"), [(2, (0,)), (0, (0, 0.2))], ids=["outlined", "overprinted"])
+    def test_a_note_number_drawn_heavier_is_not_closed_up(
+        self,
+        tmp_path: Path,
+        render_mode: int,
+        offsets: tuple[float, ...],
+    ) -> None:
+        """It has the amount's font and size, so only how it is drawn sets it apart."""
+        pdf = fitz.open()
+        page = pdf.new_page()
+        page.insert_text((72, 100), "Total $500", fontsize=11)
+        x = 72 + fitz.get_text_length("Total $500", fontsize=11)
+        for offset in offsets:
+            page.insert_text((x + offset, 100), "1", fontsize=11, render_mode=render_mode)
+        pdf.save(tmp_path / "note.pdf")
+        pdf.close()
+
+        assert "$500 1" in _parsed_text(tmp_path / "note.pdf").replace("*", "")
+
+    def test_two_linked_pieces_that_touch_keep_both_links(self, tmp_path: Path) -> None:
+        pdf = fitz.open()
+        page = pdf.new_page()
+        x = 72.0
+        for text, size, uri in (("Form1040", 11, "https://a.example/1040"), ("Guide", 10.5, "https://b.example/g")):
+            width = fitz.get_text_length(text, fontsize=size)
+            page.insert_text((x, 100), text, fontsize=size)
+            page.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(x, 88, x + width, 104), "uri": uri})
+            x += width
+        pdf.save(tmp_path / "links.pdf")
+        pdf.close()
+
+        text = _parsed_text(tmp_path / "links.pdf")
+
+        assert "(https://a.example/1040)" in text, text
+        assert "(https://b.example/g)" in text, text
 
     @pytest.mark.parametrize(
         ("lines", "kept"),
@@ -2188,6 +2306,109 @@ class TestPyMuPDF4LLMSaysWhatThePageSays:
         text = _parsed_text(path, parser())
 
         assert "April 15th[3]" in text, text
+
+    def test_a_word_or_amount_in_two_sizes_or_styles_is_not_spaced(self, tmp_path: Path) -> None:
+        lines = [
+            [("The D", "tiro", 11), ("EFENDANT", "tiro", 8.5), (" moves.", "tiro", 11)],  # small capitals
+            [("Re: ", "tiro", 11), ("M", "tibo", 11), ("EMORANDUM", "tibo", 8.5), (" filed.", "tiro", 11)],
+            [("Total due $1,234", "helv", 11), (".56", "helv", 8), (" today.", "helv", 11)],  # small cents
+            [("A ", "helv", 11), ("non", "hebo", 11), ("refundable deposit.", "helv", 11)],
+            [("Id", "tiit", 11), (". at 5; (", "tiro", 11), ("see", "tiit", 11), (") too.", "tiro", 11)],
+            # sizes a fraction apart, as some tools rewrite a page
+            [("Tax year 20", "helv", 9.86), ("16 is open.", "helv", 9.89)],
+            [("FEE $1,234", "cour", 11), (".56", "cour", 8)],  # a line written as code
+        ]
+        _write_runs(tmp_path / "runs.pdf", lines)
+
+        result = PyMuPDF4LLMParser().parse(
+            Document(source_path=str(tmp_path / "runs.pdf"), format=DocumentFormat.PDF),
+        )
+
+        text = "\n".join(element.content for element in result.elements)
+        for expected in (
+            "The DEFENDANT moves.",
+            "Re: **MEMORANDUM** filed.",
+            "Total due $1,234.56 today.",
+            "A **non**refundable deposit.",
+            "_Id_. at 5; (_see_) too.",
+            "Tax year 2016 is open.",
+            "FEE $1,234.56",
+        ):
+            assert expected in text, text
+        assert not any("\U0010fff0" <= char <= "\U0010ffff" for char in text + result.raw_content)
+
+    @pytest.mark.parametrize(
+        ("pieces", "kept"),
+        [
+            ([("The fee is $500", "helv", 11), ("1", "helv", 6, 4.5)], "$500 [1]"),
+            ([("Pay $500", "helv", 11), ("1", "helv", 6)], "$500 1"),
+            ([("Line 4", "tiro", 11), ("500", "china-s", 11)], "Line 4 500"),
+            ([("Signed by ", "hebo", 11), ("Jane Roe", "helv", 11)], "**Signed by** Jane Roe"),
+            ([("Non", "hebo", 11), ("refundable", "helv", 11, 0, 1.3)], "**Non** refundable"),
+            ([("Non", "hebo", 11), ("refundable", "helv", 11, 0, -3)], "**Non** refundable"),
+            ([("Area x", "helv", 11), ("n", "helv", 7, -2.5)], "Area x n"),
+            ([("Due", "helv", 11), ("1", "helv", 6, 4.5), ("a", "hebo", 6, 4.5)], "[1] **[a]**"),
+            ([("Paid", "helv", 11), ("nothing", "hebo", 11, 0, 0, (1, 1, 1))], "Paid **nothing**"),
+            ([("old", "helv", 11), ("new", "helv", 11)], "~~old~~ new"),
+            ([("\u2022", "china-s", 11), ("500", "hebo", 11), (" shares", "helv", 11)], "- **500** shares"),
+        ],
+        ids=[
+            "footnote-mark",
+            "small-number-on-the-line",
+            "numbers-in-two-typefaces",
+            "space-before-a-new-style",
+            "narrow-gap",
+            "overprint",
+            "subscript",
+            "two-marks",
+            "white-text",
+            "struck-and-live",
+            "bullet",
+        ],
+    )
+    def test_what_a_page_shows_apart_stays_apart(self, tmp_path: Path, pieces: list[tuple], kept: str) -> None:
+        _write_runs(tmp_path / "apart.pdf", [pieces], strike="old")
+
+        text = _parsed_text(tmp_path / "apart.pdf")
+
+        assert kept in text, text
+
+    def test_text_added_after_the_page_is_not_joined_to_the_label_it_touches(self, tmp_path: Path) -> None:
+        pdf = fitz.open()
+        page = pdf.new_page()
+        page.insert_text((72, 100), "Total", fontsize=10)
+        page.insert_text((300, 100), "as filed and then amended", fontsize=10)
+        page.insert_text((72, 200), "Signed by the filer", fontsize=10)
+        # an entry stamped onto the form later, in another typeface, starting where the label ends
+        page.insert_text((72 + fitz.get_text_length("Total", fontsize=10), 100), "500", fontsize=10, fontname="tiro")
+        pdf.save(tmp_path / "stamped.pdf")
+        pdf.close()
+
+        assert "Total 500" in _parsed_text(tmp_path / "stamped.pdf")
+
+    @pytest.mark.parametrize(
+        ("pieces", "heading"),
+        [
+            ([("O", "tiro", 18), ("RDER", "tiro", 14)], "ORDER"),
+            ([("(", "tiro", 11), ("Order)", "tiro", 18)], "(Order)"),
+        ],
+        ids=["small-capitals", "small-piece-first"],
+    )
+    def test_a_heading_in_two_sizes_stays_a_heading(
+        self,
+        tmp_path: Path,
+        pieces: list[tuple],
+        heading: str,
+    ) -> None:
+        body = [[("The motion to dismiss the petition is denied for the reasons stated.", "tiro", 11)]] * 3
+        _write_runs(tmp_path / "heading.pdf", [pieces, *body])
+
+        result = PyMuPDF4LLMParser().parse(
+            Document(source_path=str(tmp_path / "heading.pdf"), format=DocumentFormat.PDF),
+        )
+
+        headings = [element.content for element in result.elements if element.element_type == ElementType.TITLE]
+        assert headings == [heading], result.raw_content
 
     def test_a_damaged_page_does_not_stop_the_file_being_read(self, tmp_path: Path) -> None:
         pdf = fitz.open()

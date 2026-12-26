@@ -603,7 +603,7 @@ class PyMuPDF4LLMParser(BaseParser):
                 # #ASSUME: Format Conversion: Markdown parsing accurately preserves structure
                 # #VERIFY: Validate structure preservation with test documents
                 for page in pages:
-                    number, text = page["metadata"]["page"], page["text"].replace(pymupdf4llm_fixes.HYPHEN_MARK, "")
+                    number, text = page["metadata"]["page"], pymupdf4llm_fixes.without_marks(page["text"])
                     found = self._markdown_to_elements(text, number)
                     if left_out := _left_out_elements(pdf_doc[number - 1], number, found):
                         found.extend(left_out)
