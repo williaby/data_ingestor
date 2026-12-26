@@ -14,6 +14,7 @@ from rich.console import Console
 from rich.logging import RichHandler
 from rich.markup import escape
 from rich.table import Table
+from rich.text import Text
 
 from data_ingestor.benchmarking import BenchmarkOrchestrator, BenchmarkReporter
 from data_ingestor.chunking import ByTitleChunker, TokenChunker
@@ -141,13 +142,13 @@ def process(
         # PyMuPDF has priority 100 (fast fallback)
         router.parser_registry.register(pymupdf_parser, [DocumentFormat.PDF])
 
-        console.print(f"[bold blue]Processing document:[/bold blue] {file_path}")
+        console.print("[bold blue]Processing document:[/bold blue]", Text(str(file_path)))
 
         # Process document
         document, result = router.process_document(source_path=file_path)
 
         if not result.success:
-            console.print(f"[bold red]Error:[/bold red] {result.error_message}")
+            console.print("[bold red]Error:[/bold red]", Text(str(result.error_message)))
             sys.exit(1)
 
         if document.status is ProcessingStatus.REQUIRES_REVIEW:
@@ -196,18 +197,18 @@ def process(
 
             if format == "both":
                 json_path, markdown_path = exporter.both_paths(output)
-                console.print(f"\n[bold green]✓[/bold green] JSON output saved to {json_path}")
-                console.print(f"[bold green]✓[/bold green] Markdown output saved to {markdown_path}")
+                console.print("\n[bold green]✓[/bold green] JSON output saved to", Text(str(json_path)))
+                console.print("[bold green]✓[/bold green] Markdown output saved to", Text(str(markdown_path)))
             elif format == "markdown" and include_chunks:
-                console.print(f"\n[bold green]✓[/bold green] Markdown output saved to {output}")
+                console.print("\n[bold green]✓[/bold green] Markdown output saved to", Text(str(output)))
             else:
-                console.print(f"\n[bold green]✓[/bold green] Output saved to {output}")
+                console.print("\n[bold green]✓[/bold green] Output saved to", Text(str(output)))
         else:
             # Display preview
             _display_preview(document, console)
 
     except Exception as e:
-        console.print(f"[bold red]Error:[/bold red] {e}")
+        console.print("[bold red]Error:[/bold red]", Text(str(e)))
         if ctx.obj["debug"]:
             console.print_exception()
         sys.exit(1)
@@ -658,7 +659,7 @@ def benchmark(
         _print_benchmark_summary(console, results, saved_path)
 
     except Exception as e:
-        console.print(f"\n[bold red]Error:[/bold red] {escape(str(e))}")
+        console.print("\n[bold red]Error:[/bold red]", Text(str(e)))
         if ctx.obj["debug"]:
             console.print_exception()
         sys.exit(1)
@@ -782,14 +783,14 @@ def benchmark_report(
         console.print("[bold green]✓ Reports Generated[/bold green]\n")
 
         for format_name, file_path in generated_files:
-            console.print(f"[cyan]{format_name}:[/cyan] {file_path}")
+            console.print(f"[cyan]{format_name}:[/cyan]", Text(str(file_path)))
 
         if "html" in [f[0] for f in generated_files]:
             html_file = next(f[1] for f in generated_files if f[0] == "HTML")
             console.print(f"\n[dim]Open in browser:[/dim] file://{Path(html_file).absolute()}")
 
     except Exception as e:
-        console.print(f"\n[bold red]Error:[/bold red] {e}")
+        console.print("\n[bold red]Error:[/bold red]", Text(str(e)))
         if ctx.obj["debug"]:
             console.print_exception()
         sys.exit(1)
@@ -809,7 +810,8 @@ def _display_preview(document: Any, console: Console) -> None:
         element_type = element.element_type.value
         content = element.content[:100] + "..." if len(element.content) > 100 else element.content
 
-        console.print(f"[cyan]{element_type}[/cyan]: {content}")
+        # Text, not markup: square brackets, a final backslash or ":smile:" in a document print as they are
+        console.print(f"[cyan]{element_type}[/cyan]:", Text(content))
 
     if len(document.elements) > 10:
         console.print(f"\n[dim]... and {len(document.elements) - 10} more elements[/dim]")
@@ -820,7 +822,7 @@ def _display_preview(document: Any, console: Console) -> None:
         for i, chunk in enumerate(document.chunks[:3]):
             content = chunk.content[:150] + "..." if len(chunk.content) > 150 else chunk.content
             console.print(f"[yellow]Chunk {i + 1}[/yellow] ({chunk.token_count} tokens):")
-            console.print(f"  {content}\n")
+            console.print(Text(f"  {content}\n"))
 
         if len(document.chunks) > 3:
             console.print(f"[dim]... and {len(document.chunks) - 3} more chunks[/dim]")

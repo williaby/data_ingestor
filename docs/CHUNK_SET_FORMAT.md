@@ -123,8 +123,10 @@ on many sets that have chunks.
 - A document that is not a tax return and is deleted from the store keeps its chunk set, unchanged, with its text.
 - A run that fails for a document can leave its older text in place, with `sha256` showing which version of the
   file it came from.
-- A run that reads its listings leaves no listed document's text under labels that no longer apply: before any
-  conversion, it removes the text if `entity_id`, `is_confidential` or the file's hash changed, and applies the other
+- A run that reads its listings leaves no listed document's text under labels that no longer apply, with one
+  exception: where the stored set cannot be rewritten (a file system error) and the document then fails, the set
+  keeps its old text and labels, and the run reports that the set could not be brought up to date. Before any
+  conversion, a run removes the text if `entity_id`, `is_confidential` or the file's hash changed, and applies the other
   current labels. Withdrawn consent is applied the same way. If the store record has no `sha256`, a replaced file is
   noticed only when that document is downloaded, just before its own conversion.
 - A run looks at the documents updated since `--updated-since` (all of them without it) and at tax returns. It does

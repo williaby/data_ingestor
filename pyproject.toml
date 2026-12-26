@@ -35,7 +35,7 @@ dependencies = [
     # Format detection
     "python-magic>=0.4.27,<0.5.0",
     # PDF processing
-    "pymupdf>=1.24.0,<2.0.0",
+    "pymupdf>=1.27.1,<2.0.0",  # parsers/pymupdf4llm_fixes.py
     "pymupdf4llm>=0.0.25,<0.0.26",
     # Note: Advanced PDF processing with marker-pdf available via optional extra
     # Install with: uv sync --extra advanced-pdf
