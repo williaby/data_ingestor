@@ -721,11 +721,15 @@ class TestProcessReportsExtraction:
 
 
 def test_the_preview_prints_square_brackets_as_the_document_has_them(runner: CliRunner, tmp_path: Path) -> None:
-    """Brackets were read as console markup: words vanished, and "[/s/ Name]" stopped the command."""
+    """Brackets were read as console markup: words vanished, and "[/s/ Name]" stopped the command.
+
+    A final backslash must not print twice, nor ":warning:" become a picture.
+    """
     pdf = fitz.open()
     page = pdf.new_page()
     page.insert_text((72, 100), "The trustee [the successor trustee] shall pay [redacted].", fontsize=11)
     page.insert_text((72, 114), "Signed [/s/ Jane Example]", fontsize=11)
+    page.insert_text((72, 400), "Filed :warning: under C:\\Ledger\\", fontsize=11)
     path = tmp_path / "brackets.pdf"
     pdf.save(path)
     pdf.close()
@@ -737,3 +741,5 @@ def test_the_preview_prints_square_brackets_as_the_document_has_them(runner: Cli
     assert "[the successor trustee]" in shown
     assert "[redacted]" in shown
     assert "[/s/ Jane Example]" in shown
+    assert "Filed :warning: under C:\\Ledger\\" in shown
+    assert "Ledger\\\\" not in shown

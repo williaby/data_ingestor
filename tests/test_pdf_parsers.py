@@ -13,6 +13,7 @@ from data_ingestor.core.base import BaseParser
 from data_ingestor.core.exceptions import ParserError
 from data_ingestor.core.models import Document, DocumentElement, DocumentFormat, ElementType, ProcessingStatus
 from data_ingestor.parsers.pdf_parser import MarkerParser, PyMuPDF4LLMParser, PyMuPDFParser
+from data_ingestor.parsers.pymupdf4llm_fixes import HYPHEN_MARK
 from data_ingestor.pipeline.router import DocumentRouter
 
 # The marker-pdf package is an optional extra (advanced-pdf) that is not always
@@ -1958,11 +1959,15 @@ class TestPyMuPDF4LLMSaysWhatThePageSays:
         ids=["trailing-minus", "form-name", "range", "dash-alone"],
     )
     def test_a_hyphen_that_ends_a_line_is_kept(self, tmp_path: Path, lines: list[str], kept: list[str]) -> None:
-        _write_page(tmp_path / "hyphen.pdf", lines)
+        path = tmp_path / "hyphen.pdf"
+        _write_page(path, lines)
 
-        text = _parsed_text(tmp_path / "hyphen.pdf")
+        result = PyMuPDF4LLMParser().parse(Document(source_path=str(path), format=DocumentFormat.PDF))
 
+        text = "\n".join(element.content for element in result.elements)
         assert all(part in text for part in kept), text
+        # the mark that keeps the hyphen is taken out again
+        assert HYPHEN_MARK not in text + result.raw_content
 
     def test_a_word_divided_at_a_line_end_is_still_joined(self, tmp_path: Path) -> None:
         _write_page(tmp_path / "word.pdf", ["The court held that the exam-", "ination was enough."], leading=13)

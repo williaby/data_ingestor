@@ -169,6 +169,15 @@ def is_raised_small(span: dict[str, Any], left: float, before: tuple[float, floa
     return bool(own < 0.9 * size and -0.5 * own < left - right < 0.25 * own)
 
 
+def _bracket_note(span: dict[str, Any]) -> None:
+    """Put brackets round the note in a span's characters, leaving what ends the word before it."""
+    chars = span["chars"]
+    start = note_start("".join(char["c"] for char in chars))
+    note = chars[start:]
+    if any(char["c"].strip() for char in note):
+        span["chars"] = [*chars[:start], {**note[0], "c": "["}, *note, {**note[-1], "c": "]"}]
+
+
 class _BracketedSuperscripts:
     """A text page whose footnote marks in one cell are in brackets."""
 
@@ -176,27 +185,25 @@ class _BracketedSuperscripts:
         self._textpage = textpage
         self._cell = pymupdf.Rect(cell)
 
-    def extractRAWDICT(self) -> Any:
+    def extractRAWDICT(self) -> Any:  # NOSONAR - the name PyMuPDF calls
         data = self._textpage.extractRAWDICT()
         for block in data["blocks"]:
             for line in block.get("lines", []):
-                before: tuple[float, float] | None = None
-                for span in line["spans"]:
-                    chars = span["chars"]
-                    inside = [char for char in chars if char["c"].strip() and self._holds(char["bbox"])]
-                    if not inside:
-                        continue
-                    right = inside[-1]["bbox"][2]
-                    if before is not None and is_raised_small(span, inside[0]["bbox"][0], before):
-                        start = note_start("".join(char["c"] for char in chars))
-                        note = chars[start:]
-                        if any(char["c"].strip() for char in note):
-                            opened, closed = {**note[0], "c": "["}, {**note[-1], "c": "]"}
-                            span["chars"] = [*chars[:start], opened, *note, closed]
-                        before = (before[0], right)  # a mark that follows is measured against the same text
-                    else:
-                        before = (span["size"], right)
+                self._mark_line(line["spans"])
         return data
+
+    def _mark_line(self, spans: list[Any]) -> None:
+        before: tuple[float, float] | None = None  # size and right edge of the text before the span
+        for span in spans:
+            inside = [char for char in span["chars"] if char["c"].strip() and self._holds(char["bbox"])]
+            if not inside:
+                continue
+            right = inside[-1]["bbox"][2]
+            if before is not None and is_raised_small(span, inside[0]["bbox"][0], before):
+                _bracket_note(span)
+                before = (before[0], right)  # a mark that follows is measured against the same text
+            else:
+                before = (span["size"], right)
 
     def _holds(self, box: Any) -> bool:
         char = pymupdf.Rect(box)
@@ -228,6 +235,17 @@ def _bare(text: str) -> str:
     return "".join(char for char in text if char not in "[]" and not char.isspace())
 
 
+def _header_names(found: Any, first_row: list[Any]) -> list[str]:
+    """A table's column names, with the footnote marks of a first row that is its header."""
+    names = list(found.header.names)
+    if not found.header.external:  # these are read apart from the cells, so a footnote mark is joined there
+        for n, box in enumerate(first_row[: len(names)]):
+            marked = table.extract_cells(found.textpage, box).strip() if box else ""
+            if "[" in marked and _bare(marked) == _bare(names[n] or ""):  # the same text, marks apart
+                names[n] = marked
+    return [(name or f"Col{n + 1}").replace("\n", "<br>") for n, name in enumerate(names)]
+
+
 def _table_markdown(self: Any, clean: bool = False, fill_empty: bool = True) -> str:
     """``pymupdf.table.Table.to_markdown``, filling covered cells by where they are."""
     boxes = [list(row.cells) for row in self.rows]
@@ -238,14 +256,7 @@ def _table_markdown(self: Any, clean: bool = False, fill_empty: bool = True) -> 
     def written(text: str) -> str:
         return html.escape(text.replace("-", "&#45;")) if clean else text
 
-    names = list(self.header.names)
-    if not self.header.external:  # these are read apart from the cells, so a footnote mark is joined there
-        for n, box in enumerate(boxes[0][: len(names)]):
-            marked = table.extract_cells(self.textpage, box).strip() if box else ""
-            if "[" in marked and _bare(marked) == _bare(names[n] or ""):  # the same text, marks apart
-                names[n] = marked
-    names = [(name or f"Col{n + 1}").replace("\n", "<br>") for n, name in enumerate(names)]
-    output = "|" + "".join(f"{written(name)}|" for name in names) + "\n"
+    output = "|" + "".join(f"{written(name)}|" for name in _header_names(self, boxes[0])) + "\n"
     output += "|" + "|".join("---" for _ in range(self.col_count)) + "|\n"
     for row in texts[0 if self.header.external else 1 :]:
         output += "|" + "".join(f"{written(cell or '')}|" for cell in row) + "\n"
