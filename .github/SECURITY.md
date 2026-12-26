@@ -69,7 +69,7 @@ When using Data Ingestor, we recommend:
 
 - The format of a file given to `process` is detected from its content and extension
 - `process` refuses files over `max_file_size_mb` (500 by default)
-- `chunk` uploads at most 100 MB to docling-serve and downloads at most 100 MB from the document store
+- `chunk` refuses to upload a file over 100 MB to docling-serve and downloads at most 100 MB from the document store
 - A document ID must be a UUID, so it cannot name a path outside the output directory
 
 ### Parser Security

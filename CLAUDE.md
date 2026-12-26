@@ -176,7 +176,7 @@ make test-performance
 make test-smoke
 
 # Alternative: nox sessions (cross-version testing)
-uv run nox -s tests       # Full suite on Python 3.11, 3.12
+uv run nox -s tests       # All tests except slow ones, on Python 3.11, 3.12
 uv run nox -s unit        # All tests except those marked slow, integration or another layer
 uv run nox -s integration -- --cov-fail-under=0  # Integration tests (alone they are below the 70% coverage floor)
 ```
@@ -335,8 +335,9 @@ Benchmarking (benchmarking/)
   `DATA_INGESTOR_LLC_MANAGER_API_KEY` or `_API_KEY_FILE`), downloads each file to a private temp
   directory, and chunks it. `--updated-since` limits the document listing only (and the service stamps
   `updated_at` when a transaction starts, so the next mark must overlap: the run prints "Next
-  --updated-since", 5 minutes before the newest `updated_at` listed or the oldest failed one, and no later than the
-  caller's own value, or `none`, when nothing was listed or a failed document's time is unknown): every run also lists
+  --updated-since", 5 minutes before the newest `updated_at` listed or the oldest failed one. When nothing was
+  listed or a failed document's time is unknown, the mark is not moved past the caller's own value, and is `none`
+  if the caller gave none): every run also lists
   the whole Tax Returns category and reconciles consent for each, and consent is re-read from the
   current record before conversion and again before the write. It exits 1 if any document failed (one
   that can never be chunked is reported as unsupported instead, and its stored set keeps its text only
