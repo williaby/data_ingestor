@@ -7,6 +7,7 @@ the tokenizer are faked as in test_chunk_set.py. All documents and IDs are synth
 import hashlib
 import json
 import signal
+import uuid
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -221,6 +222,45 @@ def test_a_stopped_run_leaves_no_downloaded_file(
     assert left_at_the_end == [[]]
     assert written(tmp_path / "out") == set()
     assert signal.getsignal(number) == signal.SIG_DFL
+
+
+@pytest.mark.parametrize("from_store", [True, False], ids=["document-store", "one-file"])
+def test_a_run_stopped_while_writing_leaves_no_part_of_a_chunk_set(
+    from_store: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+    stop_signals: None,
+) -> None:
+    out = tmp_path / "out"
+    part_written: list[list[Path]] = []
+    left_at_the_end: list[list[Path]] = []
+
+    def stop(_descriptor: int) -> None:
+        part_written.append(list(out.glob(".*.tmp")))
+        assert signal.getsignal(signal.SIGTERM) != signal.SIG_DFL  # sending it would end the test process
+        signal.raise_signal(signal.SIGTERM)
+
+    def leave(code: int) -> None:
+        left_at_the_end.append(list(out.glob(".*.tmp")))
+        raise SystemExit(code)
+
+    monkeypatch.setattr("data_ingestor.export.chunk_set.os.fsync", stop)
+    monkeypatch.setattr("data_ingestor.utils.stop_signals._leave", leave)
+    if from_store:
+        use_api(monkeypatch, FakeDocumentsApi([make_document(updated_at=T0)]))
+        result = run(out)
+    else:
+        source = tmp_path / "sample.pdf"
+        source.write_bytes(b"%PDF-1.4 synthetic")
+        ids = ["--document-id", str(uuid.uuid4()), "--entity-id", str(uuid.uuid4())]
+        result = CliRunner().invoke(cli, ["chunk", str(source), *ids, "--output-dir", str(out)])
+
+    assert result.exit_code == 128 + signal.SIGTERM, result.output
+    assert [len(files) for files in part_written] == [1]  # the signal arrived with a set half written
+    assert left_at_the_end == [[]]
+    assert written(out) == set()
 
 
 def test_an_ignored_hangup_stays_ignored(

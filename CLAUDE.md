@@ -334,7 +334,8 @@ Benchmarking (benchmarking/)
   documents from the document store's HTTP API (`DATA_INGESTOR_LLC_MANAGER_URL`, key from
   `DATA_INGESTOR_LLC_MANAGER_API_KEY` or `_API_KEY_FILE`), downloads each file to a private temp
   directory, and chunks it. On SIGTERM or SIGHUP a `chunk` run deletes the directory and any part-written
-  chunk set, then ends (`utils/stop_signals.py`); SIGKILL or a power loss leaves them (`chunk-*` under `TMPDIR`).
+  chunk set, then exits 128 + the signal number (`utils/stop_signals.py`); SIGKILL or a power loss leaves
+  them (`chunk-*` under `TMPDIR`).
   `--updated-since` limits the document listing only (and the service stamps `updated_at` when a transaction
   starts, so the next mark must overlap: the run prints "Next --updated-since", 5 minutes before the newest
   `updated_at` listed or the oldest failed one. When nothing was listed or a failed document's time is unknown,

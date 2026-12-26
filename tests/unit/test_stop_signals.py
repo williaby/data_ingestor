@@ -1,5 +1,6 @@
 """A stop signal deletes a run's temporary files wherever in the program it arrives."""
 
+import os
 import signal
 import subprocess
 import sys
@@ -8,6 +9,9 @@ from pathlib import Path
 import pytest
 
 pytestmark = pytest.mark.unit
+
+# what a child prints must reach us because the handler flushes it, not because nothing was buffered
+_BUFFERED = {**os.environ, "PYTHONUNBUFFERED": ""}
 
 # The signal arrives in a finalizer, where an exception raised by a handler is printed and dropped
 _STOPPED_IN_A_FINALIZER = """
@@ -43,6 +47,7 @@ def test_the_files_are_deleted_and_the_process_ends(number: signal.Signals, tmp_
         text=True,
         check=False,
         timeout=60,
+        env=_BUFFERED,
     )
 
     assert done.returncode == 128 + number, done.stderr
@@ -78,6 +83,7 @@ def test_a_stopped_child_process_leaves_its_parents_files(tmp_path: Path) -> Non
         text=True,
         check=False,
         timeout=60,
+        env=_BUFFERED,
     )
 
     assert done.stdout.split() == [str(128 + signal.SIGTERM), "True"], done.stderr
