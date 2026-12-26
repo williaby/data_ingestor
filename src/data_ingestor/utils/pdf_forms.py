@@ -252,7 +252,7 @@ def _stored_tick(widget: Any, flags: int, listed_groups: set[int]) -> tuple[Any,
     if state in ("", "Off") or (states and state not in states):
         return widget, ""  # not ticked, or another button of the group is
     if not flags & _RADIO:
-        return widget, state
+        return widget, "" if _marked_unticked(widget) else state
     # With no button drawn ticked, a radio field is listed once
     parent = mupdf.pdf_dict_gets(widget, "Parent")
     field = parent if mupdf.pdf_is_dict(parent) and not _own_field(widget) else widget
@@ -265,6 +265,22 @@ def _stored_tick(widget: Any, flags: int, listed_groups: set[int]) -> tuple[Any,
     # field is all that can be named without guessing
     alone = sum(state in _on_states(button) for button in _buttons(widget)) == 1
     return widget if states and alone else field, state
+
+
+def _marked_unticked(widget: Any) -> bool:
+    """True where a box with a list of export values is shown unticked, though its value says otherwise."""
+    # #CRITICAL: Data Integrity: unticking such a box, Chrome's viewer marks it /Off and leaves the value
+    # naming it. Without /Opt it clears the value, and a value set alone is then all that says it is ticked
+    # #VERIFY: tests/unit/test_pdf_forms.py::test_a_box_shown_unticked_is_not_listed_from_a_value_left_behind
+    if mupdf.pdf_is_null(mupdf.pdf_dict_gets_inheritable(widget, "Opt")):
+        return False
+    trailer = mupdf.pdf_trailer(mupdf.pdf_get_bound_document(widget))
+    if mupdf.pdf_to_bool(mupdf.pdf_dict_getp(trailer, "Root/AcroForm/NeedAppearances")):
+        return False  # a viewer draws the boxes again from their values
+    return all(
+        _on_states(button) and mupdf.pdf_to_name(mupdf.pdf_dict_gets(button, "AS")) == "Off"
+        for button in _buttons(widget)
+    )
 
 
 def _own_field(widget: Any) -> bool:
@@ -324,7 +340,8 @@ def _texts(widget: Any, kind: str) -> list[str]:
     if sorted(export for export, _ in picked) == sorted(texts):
         return [label for _, label in picked]
     # The places do not account for the values: each takes the words listed for it, a listed place first
-    labels = {export: label for export, label in [*choices, *picked] if label != export}
+    labels = {export: label for export, label in choices if label != export}
+    labels.update(picked)
     return [labels.get(text, text) for text in texts]
 
 

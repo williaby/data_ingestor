@@ -712,8 +712,9 @@ def test_a_dropdown_with_nothing_chosen_does_not_list_its_placeholder(tmp_path: 
     [
         ("[[(x)(First)][(x)(Second)][(y)(Third)]]", "[(x)(y)]", "[0]", "First; Third"),
         ("[[(x)(First)] (x)]", "(x)", "null", "First"),
+        ("[[(x)(First)][(x)(x)][(y)(Third)]]", "[(x)(y)]", "[1]", "x; Third"),
     ],
-    ids=["places-incomplete", "value-listed-twice"],
+    ids=["places-incomplete", "value-listed-twice", "listed-word-is-its-value"],
 )
 def test_a_choice_keeps_its_words_in_an_irregular_list(
     tmp_path: Path,
@@ -729,6 +730,30 @@ def test_a_choice_keeps_its_words_in_an_irregular_list(
     path = _form(tmp_path / "form.pdf", "x", kind=pymupdf.PDF_WIDGET_TYPE_LISTBOX, choice_values=["x"], edit=choose)
 
     assert _listed(path) == [(1, "wages", listed)]
+
+
+@pytest.mark.parametrize(
+    ("options", "redraw", "listed"),
+    [
+        ({"Opt": "[(Yes)]"}, "false", []),
+        ({"Opt": "[(Yes)]"}, "true", [(1, "status", "selected")]),
+        ({}, "false", [(1, "status", "selected (0)")]),
+    ],
+    ids=["shown-unticked", "to-be-drawn-again", "value-alone"],
+)
+def test_a_box_shown_unticked_is_not_listed_from_a_value_left_behind(
+    tmp_path: Path,
+    options: dict[str, str],
+    redraw: str,
+    listed: list[tuple[int, str, str]],
+) -> None:
+    keys = [{"AP": "<< /N << /0 null /Off null >> >>", "AS": "/Off"}]
+    path = tmp_path / "unticked.pdf"
+    with pymupdf.open(_boxes(tmp_path / "box.pdf", keys, V="/0", **options)) as document:
+        document.xref_set_key(document.pdf_catalog(), "AcroForm/NeedAppearances", redraw)
+        document.save(path)
+
+    assert _listed(path) == listed
 
 
 def test_a_state_name_that_is_not_utf_8_is_read_as_latin_text(tmp_path: Path) -> None:
