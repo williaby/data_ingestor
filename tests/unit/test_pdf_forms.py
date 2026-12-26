@@ -452,12 +452,14 @@ def test_a_page_count_beyond_the_pages_does_not_fail_the_document(tmp_path: Path
     assert _listed(path) == [(1, "wages", "48213.77")]
 
 
-def test_a_value_held_above_a_loop_of_parents_is_not_dropped_quietly(tmp_path: Path) -> None:
+@pytest.mark.parametrize("levels", [2, 80], ids=["near", "far"])
+def test_a_value_held_above_a_loop_of_parents_is_not_dropped_quietly(tmp_path: Path, levels: int) -> None:
     def hang_from_a_loop(document: Any, xref: int) -> None:
-        parent, grandparent = document.get_new_xref(), document.get_new_xref()
-        document.update_object(parent, f"<< /T (inner) /Parent {grandparent} 0 R /Kids [{xref} 0 R] >>")
-        document.update_object(grandparent, f"<< /T (outer) /FT /Tx /V (4471.90) /Parent {parent} 0 R >>")
-        document.xref_set_key(xref, "Parent", f"{parent} 0 R")
+        chain = [document.get_new_xref() for _ in range(levels)]
+        for number, above in zip(chain, [*chain[1:], chain[0]], strict=True):
+            held = " /FT /Tx /V (4471.90)" if number == chain[-1] else ""
+            document.update_object(number, f"<< /T (level) /Parent {above} 0 R{held} >>")
+        document.xref_set_key(xref, "Parent", f"{chain[0]} 0 R")
         document.xref_set_key(xref, "V", "null")
 
     path = _form(tmp_path / "loop.pdf", edit=hang_from_a_loop)
@@ -488,6 +490,9 @@ def test_a_broken_field_fails_only_if_it_holds_a_value(tmp_path: Path, value: st
             read_form_values(path)
     else:
         assert read_form_values(path) == []
+
+
+_INLINE = (("over65", 700), ("blind", 660))  # names and heights of two buttons
 
 
 def _boxes(path: Path, keys: list[dict[str, str]], **group: str) -> Path:
@@ -621,6 +626,109 @@ def test_named_radio_fields_under_one_section_are_all_listed(tmp_path: Path) -> 
     path = _boxes(tmp_path / "named.pdf", keys)
 
     assert [value.label for value in read_form_values(path)] == ["status.a", "status.b"]
+
+
+@pytest.mark.parametrize(
+    "drawings",
+    ["/AP << /N << /Yes null /Off null >> >> /AS /Off", ""],
+    ids=["drawn", "not-drawn"],
+)
+def test_radio_fields_written_inline_are_all_listed(tmp_path: Path, drawings: str) -> None:
+    """Fields with no object numbers of their own must not be taken for one another."""
+    keys = f"/Type /Annot /Subtype /Widget /FT /Btn /Ff 32768 /V /Joint {drawings.replace('Yes', 'Joint')}"
+    path = tmp_path / "inline.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page()
+        first, second = (f"<< {keys} /T ({name}) /Rect [72 {top} 90 {top + 18}] >>" for name, top in _INLINE)
+        document.xref_set_key(page.xref, "Annots", f"[{first} {second}]")
+        document.save(path)
+
+    assert [value.label for value in read_form_values(path)] == [name for name, _ in _INLINE]
+
+
+def test_radio_buttons_whose_fields_are_written_inline_are_all_listed(tmp_path: Path) -> None:
+    keys = [{"Parent": f"<< /T ({name}) /FT /Btn /Ff 32768 /V /Yes >>"} for name, _ in _INLINE]
+    path = _boxes(tmp_path / "parents.pdf", keys)
+
+    assert [value.label for value in read_form_values(path)] == [name for name, _ in _INLINE]
+
+
+@pytest.mark.parametrize(
+    ("states", "listed"),
+    [(("Yes", "Yes"), "Filing status"), (("S", "Yes"), "Married")],
+    ids=["shared", "its-own"],
+)
+def test_a_button_is_named_only_if_it_alone_has_the_chosen_state(
+    tmp_path: Path,
+    states: tuple[str, str],
+    listed: str,
+) -> None:
+    """With no button drawn ticked, two that share a state cannot be told apart."""
+    keys = [
+        {"TU": f"({who})", "AP": f"<< /N << /{state} null /Off null >> >>", "AS": "/Off"}
+        for who, state in zip(("Single", "Married"), states, strict=True)
+    ]
+    path = _boxes(tmp_path / "shared.pdf", keys, V="/Yes", Ff=str(1 << 15), TU="(Filing status)")
+
+    assert _listed(path) == [(1, listed, "selected (Yes)")]
+
+
+def test_named_buttons_of_one_radio_field_are_listed_once(tmp_path: Path) -> None:
+    """Some writers name each button, though the field and its value are the parent's."""
+    keys = [{"T": f"({who})"} for who in ("Single", "Married")]
+    path = _boxes(tmp_path / "kids.pdf", keys, V="/Married", Ff=str(1 << 15))
+
+    assert _listed(path) == [(1, "status", "selected (Married)")]
+
+
+def test_a_named_button_drawn_unticked_beside_the_ticked_one_is_not_listed(tmp_path: Path) -> None:
+    keys = [
+        {"T": f"({who})", "AP": "<< /N << /Yes null /Off null >> >>", "AS": state}
+        for who, state in (("Single", "/Off"), ("Married", "/Yes"))
+    ]
+    path = _boxes(tmp_path / "kids.pdf", keys, V="/Yes", Ff=str(1 << 15))
+
+    assert _listed(path) == [(1, "status.Married", "selected (Yes)")]
+
+
+def test_a_dropdown_with_nothing_chosen_does_not_list_its_placeholder(tmp_path: Path) -> None:
+    def clear(document: Any, xref: int) -> None:
+        document.xref_set_key(xref, "Opt", "[[() (None of the above)] [(2) (Married)]]")
+        document.xref_set_key(xref, "V", "null")
+
+    path = _form(
+        tmp_path / "form.pdf",
+        "2",
+        kind=pymupdf.PDF_WIDGET_TYPE_COMBOBOX,
+        choice_values=["2"],
+        edit=clear,
+    )
+
+    assert _listed(path) == []
+
+
+@pytest.mark.parametrize(
+    ("options", "value", "places", "listed"),
+    [
+        ("[[(x)(First)][(x)(Second)][(y)(Third)]]", "[(x)(y)]", "[0]", "First; Third"),
+        ("[[(x)(First)] (x)]", "(x)", "null", "First"),
+    ],
+    ids=["places-incomplete", "value-listed-twice"],
+)
+def test_a_choice_keeps_its_words_in_an_irregular_list(
+    tmp_path: Path,
+    options: str,
+    value: str,
+    places: str,
+    listed: str,
+) -> None:
+    def choose(document: Any, xref: int) -> None:
+        for key, source in (("Opt", options), ("V", value), ("I", places)):
+            document.xref_set_key(xref, key, source)
+
+    path = _form(tmp_path / "form.pdf", "x", kind=pymupdf.PDF_WIDGET_TYPE_LISTBOX, choice_values=["x"], edit=choose)
+
+    assert _listed(path) == [(1, "wages", listed)]
 
 
 def test_a_state_name_that_is_not_utf_8_is_read_as_latin_text(tmp_path: Path) -> None:
