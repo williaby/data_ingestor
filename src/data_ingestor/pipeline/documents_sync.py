@@ -30,6 +30,7 @@ from data_ingestor.sources import (
     DocumentRecordError,
     DocumentsApiClient,
 )
+from data_ingestor.utils.stop_signals import removed_if_stopped
 
 if TYPE_CHECKING:  # importing it loads transformers, so the run does that only when it converts something
     from data_ingestor.chunking import HybridDocumentChunker
@@ -406,7 +407,9 @@ class _Sync:
         The first item is the chunk set, or the reason the document can never have one. That
         reason is returned, not raised, so the same checks run before anything on disk changes.
         """
-        with tempfile.TemporaryDirectory(prefix="chunk-") as scratch:
+        holding = tempfile.TemporaryDirectory(prefix="chunk-")
+        # registered until the directory is gone: a stop signal deletes it too
+        with removed_if_stopped(Path(holding.name)), holding as scratch:
             try:
                 downloaded = self._client.download_file(current.id, Path(scratch))
             except DocumentNotFoundError:

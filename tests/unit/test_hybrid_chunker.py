@@ -540,6 +540,82 @@ def _cited(doc: DoclingDocument, cap: int = 64) -> list[tuple[str, int, int, lis
     return [(c.content, c.start_page, c.end_page, c.metadata["section_hierarchy"]) for c in chunks]
 
 
+def test_list_items_have_their_own_markers_and_no_others() -> None:
+    """An invented number would read as a clause number of the document; a dropped tick changes the answer."""
+    doc = blank_docling(pages=1)
+    group = doc.add_list_group()
+    for marker, text in (
+        ("1.", "The trustee distributes income."),
+        ("", "(a) First to the spouse."),
+        ("", "(b) Then to the children."),
+        ("\u2713", "Federal return"),
+        ("\u2717", "State return"),
+        ("\uf0b7", "Word bullet"),
+        ("\u2022", "plain bullet"),
+        ("\u25cf", "Chosen option"),
+        # Word's glyphs, as a PDF's text holds them
+        ("\uf06e", "square bullet"),
+        ("\uf0fc", "ticked"),
+        ("\uf0a8", "not ticked"),
+    ):
+        doc.add_list_item(text=text, marker=marker, parent=group, prov=page_prov(1))
+
+    text = "\n".join(content for content, _, _, _ in _cited(doc))
+
+    assert text.splitlines() == [
+        "1. The trustee distributes income.",
+        "(a) First to the spouse.",
+        "(b) Then to the children.",
+        "\u2713 Federal return",
+        "\u2717 State return",
+        "- Word bullet",
+        "- plain bullet",
+        "\u25cf Chosen option",
+        "\u25a0 square bullet",
+        "\u2713 ticked",
+        "\u2610 not ticked",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("items", "cell"),
+    [
+        ([("", "5"), ("", "000")], "\u2022 5 \u2022 000"),
+        ([("\u2022", "$1,000"), ("\uf0b7", "$2,000")], "\u2022 $1,000 \u2022 $2,000"),
+        ([("\u2713", "Federal"), ("\u2717", "State")], "\u2713 Federal \u2717 State"),
+    ],
+    ids=["no-markers", "bullets", "ticks"],
+)
+def test_list_items_in_a_table_cell_stay_apart(items: list[tuple[str, str]], cell: str) -> None:
+    """A cell is one line: values must not run together, and a dash would make an amount look negative."""
+    doc = blank_docling(pages=1)
+    table = doc.add_table(data=TableData(num_rows=2, num_cols=1, table_cells=[]), prov=page_prov(1))
+    group = doc.add_list_group(parent=table)
+    for marker, text in items:
+        doc.add_list_item(text=text, marker=marker, parent=group, prov=page_prov(1))
+    header = TableCell(
+        text="Amounts",
+        start_row_offset_idx=0,
+        end_row_offset_idx=1,
+        start_col_offset_idx=0,
+        end_col_offset_idx=1,
+        column_header=True,
+    )
+    rich = RichTableCell(
+        text="",
+        ref=group.get_ref(),
+        start_row_offset_idx=1,
+        end_row_offset_idx=2,
+        start_col_offset_idx=0,
+        end_col_offset_idx=1,
+    )
+    table.data.table_cells = [header, rich]
+
+    text = "\n".join(content for content, _, _, _ in _cited(doc))
+
+    assert f"| {cell} |" in text, text
+
+
 def test_text_inside_a_picture_reaches_a_chunk_with_its_page() -> None:
     doc = blank_docling(pages=2)
     heading = doc.add_heading("Wages", prov=page_prov(1))

@@ -27,6 +27,7 @@ import tiktoken
 from data_ingestor.core.exceptions import ChunkingError, DataIngestorError
 from data_ingestor.core.models import Chunk
 from data_ingestor.export.contract import validate_chunk_set
+from data_ingestor.utils.stop_signals import removed_if_stopped
 
 logger = logging.getLogger(__name__)
 
@@ -774,15 +775,16 @@ def write_chunk_set(chunk_set: dict[str, Any], output_dir: Path, *, file_mode: i
 
     fd, tmp_name = tempfile.mkstemp(dir=output_dir, prefix=f".{document_id}.", suffix=".tmp")
     tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        tmp_path.chmod(file_mode)
-        tmp_path.replace(target)  # atomic on one filesystem
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    with removed_if_stopped(tmp_path):
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            tmp_path.chmod(file_mode)
+            tmp_path.replace(target)  # atomic on one filesystem
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
     _fsync_directory(output_dir)
     return target

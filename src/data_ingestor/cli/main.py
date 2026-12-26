@@ -24,6 +24,7 @@ from data_ingestor.core.models import DocumentFormat, ProcessingStatus
 from data_ingestor.export.exporter import DocumentExporter, OutputFormat
 from data_ingestor.parsers.pdf_parser import MarkerParser, PyMuPDF4LLMParser, PyMuPDFParser
 from data_ingestor.pipeline.router import DocumentRouter
+from data_ingestor.utils.stop_signals import ending_on_stop_signals
 
 
 def setup_logging(debug: bool = False) -> Console:
@@ -354,7 +355,8 @@ def chunk(
         if file_path is not None or any(value is not None for value in given.values()):
             msg = "--from-llc-manager takes its documents from the API, so it cannot be combined with FILE_PATH or a per-file option"
             raise click.UsageError(msg)
-        _chunk_from_llc_manager(settings, console, target_dir, updated_since)
+        with ending_on_stop_signals():
+            _chunk_from_llc_manager(settings, console, target_dir, updated_since)
         return
     if updated_since is not None:
         msg = "--updated-since needs --from-llc-manager"
@@ -379,7 +381,8 @@ def chunk(
             "document_date": document_date,
         },
     )
-    _chunk_one_file(settings, console, target_dir, job)
+    with ending_on_stop_signals():
+        _chunk_one_file(settings, console, target_dir, job)
 
 
 @dataclass(frozen=True)

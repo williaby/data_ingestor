@@ -6,7 +6,9 @@ the tokenizer are faked as in test_chunk_set.py. All documents and IDs are synth
 
 import hashlib
 import json
-from collections.abc import Callable
+import signal
+import uuid
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -175,6 +177,108 @@ def test_every_listed_document_is_downloaded_chunked_and_written(
     # titles can be personal; the console shows IDs and counts only
     assert "Synthetic Agreement" not in result.output
     assert "Chunked 2" in result.output
+
+
+@pytest.fixture
+def stop_signals() -> Iterator[None]:
+    """Give the stop signals their default action, which is what a run started from a shell has."""
+    before = {number: signal.signal(number, signal.SIG_DFL) for number in (signal.SIGTERM, signal.SIGHUP)}
+    yield
+    for number, handler in before.items():
+        signal.signal(number, handler)
+
+
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGHUP], ids=["sigterm", "sighup"])
+def test_a_stopped_run_leaves_no_downloaded_file(
+    number: signal.Signals,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+    stop_signals: None,
+) -> None:
+    held: list[Path] = []
+    left_at_the_end: list[list[Path]] = []
+
+    def stop(path: Path) -> None:
+        held.append(path)
+        assert path.is_file()
+        assert scratch in path.parents
+        assert signal.getsignal(number) != signal.SIG_DFL  # sending it would end the test process
+        signal.raise_signal(number)
+
+    def leave(code: int) -> None:
+        left_at_the_end.append(list(scratch.iterdir()))  # the real exit runs no clean-up after this
+        raise SystemExit(code)
+
+    pipeline.on_convert = stop
+    monkeypatch.setattr("data_ingestor.utils.stop_signals._leave", leave)
+    use_api(monkeypatch, FakeDocumentsApi([make_document(updated_at=T0), make_document(updated_at=T0)]))
+
+    result = run(tmp_path / "out")
+
+    assert result.exit_code == 128 + number, result.output
+    assert len(held) == 1  # the run stopped rather than going on to the next document
+    assert left_at_the_end == [[]]
+    assert written(tmp_path / "out") == set()
+    assert signal.getsignal(number) == signal.SIG_DFL
+
+
+@pytest.mark.parametrize("from_store", [True, False], ids=["document-store", "one-file"])
+def test_a_run_stopped_while_writing_leaves_no_part_of_a_chunk_set(
+    from_store: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+    stop_signals: None,
+) -> None:
+    out = tmp_path / "out"
+    part_written: list[list[Path]] = []
+    left_at_the_end: list[list[Path]] = []
+
+    def stop(_descriptor: int) -> None:
+        part_written.append(list(out.glob(".*.tmp")))
+        assert signal.getsignal(signal.SIGTERM) != signal.SIG_DFL  # sending it would end the test process
+        signal.raise_signal(signal.SIGTERM)
+
+    def leave(code: int) -> None:
+        left_at_the_end.append(list(out.glob(".*.tmp")))
+        raise SystemExit(code)
+
+    monkeypatch.setattr("data_ingestor.export.chunk_set.os.fsync", stop)
+    monkeypatch.setattr("data_ingestor.utils.stop_signals._leave", leave)
+    if from_store:
+        use_api(monkeypatch, FakeDocumentsApi([make_document(updated_at=T0)]))
+        result = run(out)
+    else:
+        source = tmp_path / "sample.pdf"
+        source.write_bytes(b"%PDF-1.4 synthetic")
+        ids = ["--document-id", str(uuid.uuid4()), "--entity-id", str(uuid.uuid4())]
+        result = CliRunner().invoke(cli, ["chunk", str(source), *ids, "--output-dir", str(out)])
+
+    assert result.exit_code == 128 + signal.SIGTERM, result.output
+    assert [len(files) for files in part_written] == [1]  # the signal arrived with a set half written
+    assert left_at_the_end == [[]]
+    assert written(out) == set()
+
+
+def test_an_ignored_hangup_stays_ignored(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: Pipeline,
+    scratch: Path,
+    stop_signals: None,
+) -> None:
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)  # as nohup does
+    seen: list[object] = []
+    pipeline.on_convert = lambda _path: seen.append(signal.getsignal(signal.SIGHUP))
+    use_api(monkeypatch, FakeDocumentsApi([make_document(updated_at=T0)]))
+
+    result = run(tmp_path / "out")
+
+    assert result.exit_code == 0, result.output
+    assert seen == [signal.SIG_IGN]
 
 
 def test_downloaded_files_are_removed_after_each_document(
