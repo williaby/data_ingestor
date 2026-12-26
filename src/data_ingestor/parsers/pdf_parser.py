@@ -1,6 +1,7 @@
 """PDF parser implementations."""
 
 import logging
+import os
 import re
 import time
 import unicodedata
@@ -23,7 +24,12 @@ from data_ingestor.core.models import (
     ElementType,
     ParserResult,
 )
-from data_ingestor.utils.llm_endpoint import require_local_llm_endpoint
+from data_ingestor.utils.llm_endpoint import is_loopback_url, proxy_applies, require_local_llm_endpoint
+
+# #CRITICAL: Privacy: ONNX Runtime, which Marker loads, reports usage to Microsoft as soon as it is
+# imported. This has to be set before that import; a value the operator chose is kept.
+# #VERIFY: tests/unit/test_marker_llm_guard.py::test_onnx_runtime_telemetry_is_off
+os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
 
 logger = logging.getLogger(__name__)
 
@@ -661,6 +667,23 @@ class PyMuPDF4LLMParser(BaseParser):
             fitz.TOOLS.unset_quad_corrections(skipped)
 
 
+def _ocr_server_exposure() -> str | None:
+    """Why page images sent to Marker's OCR server (Surya) could leave this machine, or None.
+
+    Marker's "balanced" mode, its default with a CUDA GPU, posts page images to that server. Surya builds
+    its own HTTP clients, which read the proxy settings, and takes the address from its own settings
+    (the environment or a local.env file).
+    """
+    from surya.settings import settings  # type: ignore[import-not-found,unused-ignore]
+
+    url = settings.SURYA_INFERENCE_URL or f"http://{settings.SURYA_INFERENCE_HOST}"
+    if not is_loopback_url(url):
+        return "SURYA_INFERENCE_URL or SURYA_INFERENCE_HOST names another machine"
+    if proxy_applies(url):
+        return "a proxy setting applies to it (add 127.0.0.1 and localhost to NO_PROXY)"
+    return None
+
+
 class MarkerParser(BaseParser):
     """PDF parser using Marker for advanced extraction with tables and formulas.
 
@@ -689,8 +712,6 @@ class MarkerParser(BaseParser):
         # LLM configuration with fallback support
         # #CRITICAL: Model Fallback: Primary (free) model may have rate limits or availability issues
         # #VERIFY: Fallback to paid model ensures reliability
-        import os
-
         self.use_llm = os.getenv("MARKER_USE_LLM", "false").lower() == "true"
         self.openrouter_api_key = os.getenv("OPENROUTER_API_KEY")
 
@@ -808,6 +829,7 @@ class MarkerParser(BaseParser):
             from marker.config.parser import ConfigParser
             from marker.converters.pdf import PdfConverter
             from marker.models import create_model_dict
+            from marker.settings import settings as marker_settings
 
             # Load Marker models
             # #CRITICAL: Model Loading: First-time model download can take minutes (~2GB)
@@ -834,6 +856,18 @@ class MarkerParser(BaseParser):
             # #VERIFY: Monitor processing time and quality improvements
             config["paginate_output"] = True  # Add page separators for page tracking
             config["force_ocr"] = False  # Disabled: Too slow for real-world PDFs (was causing 20+ min hangs)
+            # #CRITICAL: Privacy: page images must not go to a proxy or another machine. With the "indra"
+            # backend Marker reads every page inside this process and never calls its OCR server. (Its "fast"
+            # mode does the same, but crashes on a blank page.)
+            # #VERIFY: tests/unit/test_marker_llm_guard.py::test_an_exposed_ocr_server_is_not_used
+            server_notice = None
+            exposure = _ocr_server_exposure()
+            if exposure:
+                config["ocr_backend"] = "indra"
+                # Only "balanced" mode, Marker's default with a CUDA GPU, would have used the server
+                if marker_settings.TORCH_DEVICE_MODEL == "cuda":
+                    server_notice = f"Marker's OCR server was not used, because {exposure}"
+                    logger.warning(server_notice)
             # #CRITICAL: Confidentiality: Marker's "debug" option is not a log level. It writes every page
             # as an image, plus the extracted text, next to the installed package, so it must stay off.
             # #VERIFY: tests/test_pdf_parsers.py::TestMarkerParser::test_debug_dumps_stay_off
@@ -984,6 +1018,8 @@ class MarkerParser(BaseParser):
                 "llm_fallback_used": llm_model_used == self.llm_model_fallback if llm_model_used else False,
             }
             warnings: list[str] = []
+            if server_notice:
+                warnings.append(server_notice)
             with closing(_open_pdf(document.source_path)) as pdf_doc:
                 _report_gaps(pdf_doc, elements, enhanced_metadata, warnings)
 
@@ -1078,6 +1114,10 @@ class MarkerParser(BaseParser):
         config["openai_base_url"] = self.llm_base_url
         config["openai_model"] = llm_model
         config["redo_inline_math"] = True  # Highest quality inline math with LLM
+        # #CRITICAL: Concurrency: Marker renders page crops with pdfium from its LLM threads without a
+        # lock, which can crash the whole process on a document with two tables. One call at a time.
+        # #VERIFY: tests/unit/test_marker_llm_guard.py::test_local_endpoint_is_passed_to_marker_and_no_hosted_url_remains
+        config["max_concurrency"] = 1
 
         # Create ConfigParser and converter
         config_parser = ConfigParser(config)

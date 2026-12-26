@@ -2,19 +2,28 @@
 
 import importlib
 import os
+import subprocess
 import sys
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from types import ModuleType
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import fitz  # type: ignore[import-untyped]
 import pytest
 
 from data_ingestor.core.exceptions import ConfigurationError
+from data_ingestor.core.models import Document, DocumentFormat, ParserResult
 from data_ingestor.parsers.pdf_parser import MarkerParser
-from data_ingestor.utils.llm_endpoint import is_loopback_url, local_http_client, require_local_llm_endpoint
+from data_ingestor.utils.llm_endpoint import (
+    is_loopback_url,
+    local_http_client,
+    proxy_applies,
+    require_local_llm_endpoint,
+)
 
 LOCAL = "http://127.0.0.1:8081/v1"
 
@@ -239,6 +248,7 @@ def test_local_endpoint_is_passed_to_marker_and_no_hosted_url_remains() -> None:
     (passed_config,) = config_parser_module.ConfigParser.call_args.args
     assert passed_config["openai_base_url"] == LOCAL
     assert passed_config["llm_service"] == "data_ingestor.parsers.local_llm_service.LocalOpenAIService"
+    assert passed_config["max_concurrency"] == 1
 
 
 def test_no_hosted_llm_url_is_hardcoded_in_the_parser_module() -> None:
@@ -247,3 +257,156 @@ def test_no_hosted_llm_url_is_hardcoded_in_the_parser_module() -> None:
     import data_ingestor.parsers.pdf_parser as module
 
     assert "openrouter.ai" not in inspect.getsource(module)
+
+
+PROXY = "http://192.0.2.9:3128"
+
+
+@pytest.mark.parametrize(
+    ("variables", "url", "applies"),
+    [
+        ({}, LOCAL, False),
+        ({"HTTP_PROXY": PROXY}, LOCAL, True),
+        ({"http_proxy": PROXY}, LOCAL, True),
+        ({"ALL_PROXY": PROXY}, LOCAL, True),
+        ({"HTTPS_PROXY": PROXY}, LOCAL, False),
+        ({"HTTP_PROXY": PROXY, "NO_PROXY": "localhost, 127.0.0.1"}, LOCAL, False),
+        ({"HTTP_PROXY": PROXY, "no_proxy": "*"}, LOCAL, False),
+        ({"HTTP_PROXY": PROXY, "NO_PROXY": "localhost"}, LOCAL, True),
+        ({"HTTP_PROXY": PROXY, "NO_PROXY": "127.0.0.0/8"}, LOCAL, True),
+        # The standard library calls this an exception; httpx does not
+        ({"HTTP_PROXY": PROXY, "NO_PROXY": ".localhost"}, "http://localhost:8081", True),
+    ],
+)
+def test_whether_a_proxy_applies(
+    monkeypatch: pytest.MonkeyPatch,
+    variables: dict[str, str],
+    url: str,
+    applies: bool,
+) -> None:
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+
+    assert proxy_applies(url) is applies
+
+
+def _marker_parse(
+    monkeypatch: pytest.MonkeyPatch,
+    folder: Path,
+    server_url: str | None,
+    server_host: str,
+    *,
+    device: str = "cuda",
+    llm: str = "off",
+) -> tuple[list[dict[str, object]], ParserResult]:
+    """Parse a made-up PDF on stand-ins for Marker and Surya.
+
+    Returns every configuration Marker was given, and the result. ``llm`` is "off", "on" or "failing".
+    """
+    names = ("marker", "marker.config", "marker.config.parser", "marker.converters", "marker.converters.pdf")
+    modules = {name: MagicMock() for name in (*names, "marker.models", "marker.settings", "surya", "surya.settings")}
+    modules["marker.settings"].settings.TORCH_DEVICE_MODEL = device
+    modules["surya.settings"].settings = SimpleNamespace(
+        SURYA_INFERENCE_URL=server_url,
+        SURYA_INFERENCE_HOST=server_host,
+    )
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    output = SimpleNamespace(markdown="Made-up statement", images={}, metadata={})
+    converter = modules["marker.converters.pdf"].PdfConverter
+    converter.return_value.return_value = output
+    if llm == "failing":
+        converter.return_value.side_effect = [ConnectionError("connection refused")] * 2 + [output]
+    if llm != "off":
+        monkeypatch.setenv("MARKER_USE_LLM", "true")
+        monkeypatch.setenv("MARKER_LLM_BASE_URL", LOCAL)
+        monkeypatch.setenv("OPENROUTER_API_KEY", "made-up-key")
+    with fitz.open() as pdf:
+        pdf.new_page().insert_text((72, 72), "Made-up statement")
+        pdf.save(folder / "made-up.pdf")
+    parser = MarkerParser()
+    parser._marker_available = True
+    parser.enable_rate_limiting = False
+
+    result = parser.parse(Document(source_path=str(folder / "made-up.pdf"), format=DocumentFormat.PDF))
+
+    assert result.success, result.error_message
+    calls = modules["marker.config.parser"].ConfigParser.call_args_list
+    return [dict(call.args[0]) for call in calls], result
+
+
+@pytest.mark.parametrize(("llm", "conversions"), [("off", 1), ("on", 1), ("failing", 3)])
+@pytest.mark.parametrize(
+    ("variables", "server_url", "server_host"),
+    [
+        ({"HTTP_PROXY": PROXY}, None, "127.0.0.1"),
+        ({}, "http://gpu-box.example.test:8000/v1", "127.0.0.1"),
+        ({}, None, "gpu-box.example.test"),
+    ],
+)
+def test_an_exposed_ocr_server_is_not_used(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    variables: dict[str, str],
+    server_url: str | None,
+    server_host: str,
+    llm: str,
+    conversions: int,
+) -> None:
+    """In "balanced" mode Marker posts page images to Surya's server, unless told to read them itself."""
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+
+    configs, result = _marker_parse(monkeypatch, tmp_path, server_url, server_host, llm=llm)
+
+    # With the LLM failing: both models, then the run without it
+    assert [config.get("ocr_backend") for config in configs] == ["indra"] * conversions
+    assert [w for w in result.warnings if w.startswith("Marker's OCR server was not used")]
+
+
+def test_without_a_cuda_gpu_there_is_nothing_to_report(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Marker would not have used the server, so a proxy setting changes nothing there."""
+    monkeypatch.setenv("HTTP_PROXY", PROXY)
+
+    configs, result = _marker_parse(monkeypatch, tmp_path, None, "127.0.0.1", device="cpu")
+
+    assert configs[0]["ocr_backend"] == "indra"
+    assert not [w for w in result.warnings if "OCR server" in w]
+
+
+@pytest.mark.parametrize(
+    ("variables", "server_url"),
+    [
+        ({}, None),
+        ({}, LOCAL),
+        ({"HTTP_PROXY": PROXY, "NO_PROXY": "127.0.0.1"}, None),
+    ],
+)
+def test_a_private_ocr_server_stays_in_use(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    variables: dict[str, str],
+    server_url: str | None,
+) -> None:
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+
+    configs, result = _marker_parse(monkeypatch, tmp_path, server_url, "127.0.0.1")
+
+    assert "ocr_backend" not in configs[0]
+    assert "mode" not in configs[0]
+    assert not [w for w in result.warnings if "OCR server" in w]
+
+
+@pytest.mark.parametrize(("chosen", "expected"), [(None, "1"), ("0", "0")])
+def test_onnx_runtime_telemetry_is_off(chosen: str | None, expected: str) -> None:
+    """Set in a fresh process, as it must be there before ONNX Runtime is first imported."""
+    environment = {name: value for name, value in os.environ.items() if name != "ORT_DISABLE_TELEMETRY"}
+    if chosen is not None:
+        environment["ORT_DISABLE_TELEMETRY"] = chosen
+    code = "import os, data_ingestor.parsers.pdf_parser; print(os.environ['ORT_DISABLE_TELEMETRY'])"
+
+    command = [sys.executable, "-c", code]
+    done = subprocess.run(command, env=environment, capture_output=True, text=True, check=True)  # noqa: S603
+
+    assert done.stdout.split()[-1] == expected

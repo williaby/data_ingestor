@@ -1,6 +1,7 @@
 """Guard that keeps document text on the machine when an LLM endpoint is configured."""
 
 import ipaddress
+import urllib.request
 from urllib.parse import urlparse
 
 import httpx
@@ -45,6 +46,21 @@ def local_http_client() -> httpx.Client:
     """
     # With its own transport httpx mounts no proxy, and the transport still reads SSL_CERT_FILE
     return httpx.Client(transport=httpx.HTTPTransport(), follow_redirects=False)
+
+
+def proxy_applies(url: str) -> bool:
+    """True when a client that reads the proxy settings, as httpx and openai do, may proxy ``url``.
+
+    Only an exact ``no_proxy`` entry for the host, or ``*``, counts as an exception. httpx reads other forms
+    differently from the standard library (``.localhost`` does not exempt ``localhost``), and it ignores the
+    exceptions of the macOS and Windows system settings.
+    """
+    parts = urlparse(url)
+    proxies = urllib.request.getproxies()
+    if not (proxies.get(parts.scheme) or proxies.get("all")):
+        return False
+    exempt = {entry.strip().lower() for entry in proxies.get("no", "").split(",")}
+    return not exempt & {"*", str(parts.hostname)}
 
 
 def require_local_llm_endpoint(url: str | None) -> None:
