@@ -3,7 +3,8 @@
 SIGTERM ends a process at once, without running ``finally`` blocks. Raising an exception from a signal handler is
 not enough to run them: the signal can arrive inside a finalizer, a serializer or a library callback that swallows
 or rewraps the exception, and the run then goes on. So the handler removes the files itself and ends the process.
-SIGKILL and a power loss still leave them.
+SIGKILL and a power loss still leave them. Output still in a buffer is dropped: flushing it would block for ever
+on a reader that has stopped reading. Rich and logging flush each line as they write it.
 
 # #CRITICAL: Security: a run holds downloaded originals, tax returns among them, in the temp directory
 # #VERIFY: tests/unit/test_stop_signals.py and
@@ -13,7 +14,6 @@ SIGKILL and a power loss still leave them.
 import os
 import shutil
 import signal
-import sys
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -53,9 +53,6 @@ def ending_on_stop_signals() -> Iterator[None]:
             # a forked child inherits this handler, and the files are its parent's
             for path in list(_doomed) if os.getpid() == owner else []:
                 _delete(path)
-            for stream in (sys.stdout, sys.stderr):
-                with suppress(Exception):  # the signal may have interrupted a write to it
-                    stream.flush()
         finally:
             _leave(128 + signum)
 
