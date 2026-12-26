@@ -5,7 +5,7 @@ import os
 import subprocess
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -309,10 +309,12 @@ def _marker_parse(
     *,
     device: str = "cuda",
     llm: str = "off",
+    on_convert: Callable[[dict], None] | None = None,
 ) -> tuple[list[object], ParserResult]:
     """Parse a made-up PDF on stand-ins for Marker and Surya.
 
     Returns the OCR model each converter was given, and the result. ``llm`` is "off", "on" or "failing".
+    ``on_convert`` is given the config Marker was built from, in place of the conversion.
     """
     names = ("marker", "marker.config", "marker.config.parser", "marker.converters", "marker.converters.pdf")
     surya = ("surya", "surya.settings", "surya.inference", "surya.inference.backends", "surya.inference.backends.spawn")
@@ -331,6 +333,9 @@ def _marker_parse(
     converter.return_value.return_value = output
     if llm == "failing":
         converter.return_value.side_effect = [ConnectionError("connection refused")] * 2 + [output]
+    if on_convert:
+        config_parser = modules["marker.config.parser"].ConfigParser
+        converter.return_value.side_effect = lambda _path: on_convert(config_parser.call_args.args[0]) or output
     if llm != "off":
         monkeypatch.setenv("MARKER_USE_LLM", "true")
         monkeypatch.setenv("MARKER_LLM_BASE_URL", LOCAL)
@@ -346,6 +351,45 @@ def _marker_parse(
 
     assert result.success, result.error_message
     return [call.kwargs["artifact_dict"]["recognition_model"] for call in converter.call_args_list], result
+
+
+@pytest.mark.parametrize(
+    ("replies", "enhanced", "unanswered"),
+    [
+        ([{}, {}], False, "2 of 2"),  # the server is down, or rejects every request
+        ([{"made": "up"}, {}], True, "1 of 2"),
+        ([{"made": "up"}], True, None),
+        ([], True, None),  # a document with nothing to ask about
+    ],
+)
+def test_requests_that_got_no_answer_are_reported(
+    local_service: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    replies: list[dict[str, str]],
+    enhanced: bool,
+    unanswered: str | None,
+) -> None:
+    """Marker's service answers {} for a failed request and the conversion goes on."""
+    remaining = list(replies)
+    # What Marker's own service does: it returns the reply, or {} after logging the error
+    monkeypatch.setattr(local_service.OpenAIService, "__call__", lambda _self: remaining.pop(0), raising=False)
+
+    def convert(config: dict) -> None:
+        service = local_service.LocalOpenAIService()
+        for name, value in config.items():  # as Marker configures its service
+            if hasattr(service, name):
+                setattr(service, name, value)
+        for _reply in replies:
+            service()
+
+    _models, result = _marker_parse(monkeypatch, tmp_path, None, "127.0.0.1", llm="on", on_convert=convert)
+
+    assert remaining == []
+    assert result.metadata["llm_enhanced"] is enhanced
+    assert (result.metadata["llm_model"] is not None) is enhanced
+    reported = [w for w in result.warnings if "local LLM server" in w]
+    assert [w.split(" requests ")[0] for w in reported] == ([unanswered] if unanswered else [])
 
 
 @pytest.mark.parametrize(("llm", "conversions"), [("off", 1), ("on", 1), ("failing", 3)])
