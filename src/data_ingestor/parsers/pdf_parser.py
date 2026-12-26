@@ -25,6 +25,7 @@ from data_ingestor.core.models import (
     ElementType,
     ParserResult,
 )
+from data_ingestor.parsers import pymupdf4llm_fixes
 from data_ingestor.utils.llm_endpoint import (
     is_loopback_host,
     is_loopback_url,
@@ -391,8 +392,23 @@ class PyMuPDFParser(BaseParser):
                         if block["type"] == 0:  # Text block
                             for line in block.get("lines", []):
                                 text_content = ""
+                                before: tuple[float, float] | None = None  # size and right edge of the text before
                                 for span in line.get("spans", []):
-                                    text_content += span.get("text", "")
+                                    text = span.get("text", "")
+                                    if not text.strip():
+                                        text_content += text
+                                        continue
+                                    left, _, right, _ = span.get("bbox", (0.0, 0.0, 0.0, 0.0))
+                                    # a footnote number must not read as part of the amount before it
+                                    if before and pymupdf4llm_fixes.is_raised_small(span, left, before):
+                                        start = pymupdf4llm_fixes.note_start(text)
+                                        word_end, note = text[:start], text[start:]
+                                        text_content += f"{word_end}[{note}]" if note.strip() else text
+                                        before = (before[0], right)
+                                    else:
+                                        text_content += text
+                                        attached = text == text.rstrip()  # a mark touches its word
+                                        before = (span.get("size", 0.0), right) if attached else None
 
                                 if text_content.strip():
                                     # Determine element type based on font size
@@ -566,6 +582,8 @@ class PyMuPDF4LLMParser(BaseParser):
         try:
             import pymupdf4llm  # type: ignore[import-untyped]
 
+            pymupdf4llm_fixes.apply()
+
             # Extract markdown from PDF, one chunk per page so that every element can be cited
             # #ASSUME: Library Contract: each chunk has its 1-based page in metadata["page"]
             # #VERIFY: tests/test_pdf_parsers.py::TestPyMuPDF4LLMPagesAndTables
@@ -575,6 +593,7 @@ class PyMuPDF4LLMParser(BaseParser):
             # points of amounts in a table's first row
             fitz.TOOLS.unset_quad_corrections(False)
             with closing(_open_pdf(document.source_path)) as pdf_doc:
+                pymupdf4llm_fixes.upright_cropped_pages(pdf_doc)
                 pages = pymupdf4llm.to_markdown(pdf_doc, page_chunks=True)
                 elements: list[DocumentElement] = []
                 page_texts: list[str] = []
@@ -584,7 +603,7 @@ class PyMuPDF4LLMParser(BaseParser):
                 # #ASSUME: Format Conversion: Markdown parsing accurately preserves structure
                 # #VERIFY: Validate structure preservation with test documents
                 for page in pages:
-                    number, text = page["metadata"]["page"], page["text"]
+                    number, text = page["metadata"]["page"], page["text"].replace(pymupdf4llm_fixes.HYPHEN_MARK, "")
                     found = self._markdown_to_elements(text, number)
                     if left_out := _left_out_elements(pdf_doc[number - 1], number, found):
                         found.extend(left_out)

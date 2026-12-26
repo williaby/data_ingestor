@@ -9,6 +9,7 @@ import fitz  # PyMuPDF  # type: ignore[import-untyped]
 import pytest
 
 from data_ingestor.chunking import TokenChunker
+from data_ingestor.core.base import BaseParser
 from data_ingestor.core.exceptions import ParserError
 from data_ingestor.core.models import Document, DocumentElement, DocumentFormat, ElementType, ProcessingStatus
 from data_ingestor.parsers.pdf_parser import MarkerParser, PyMuPDF4LLMParser, PyMuPDFParser
@@ -1892,3 +1893,309 @@ class TestPyMuPDFParserUntrustedInput:
 
         assert result.success is False
         assert "synthetic cause" in (result.error_message or "")
+
+
+def _write_page(path: Path, lines: list[str], *, font: str = "helv", leading: float = 14) -> None:
+    """One page with the given lines, close enough together to be one text block."""
+    pdf = fitz.open()
+    page = pdf.new_page()
+    writer = fitz.TextWriter(page.rect)
+    face = fitz.Font(font)
+    for number, line in enumerate(lines):
+        writer.append((72, 100 + leading * number), line, font=face, fontsize=11)
+    writer.write_text(page)
+    pdf.save(path)
+    pdf.close()
+
+
+def _write_ruled_table(path: Path, *, merged: bool) -> None:
+    """A ruled table of three columns. Merged: one cell of the last column covers the last two rows."""
+    pdf = fitz.open()
+    page = pdf.new_page()
+    xs, ys = [72, 250, 360, 470], [100, 124, 148, 172]
+    for y in (ys[0], ys[1], ys[3]):
+        page.draw_line((xs[0], y), (xs[-1], y))
+    page.draw_line((xs[0], ys[2]), (xs[2] if merged else xs[-1], ys[2]))
+    for x in xs:
+        page.draw_line((x, ys[0]), (x, ys[-1]))
+
+    def cell(column: int, row: int, text: str, note: str = "") -> None:
+        x, y = xs[column] + 4, ys[row] + 17
+        page.insert_text((x, y), text, fontsize=10)
+        if note:
+            page.insert_text((x + fitz.get_text_length(text, fontsize=10), y - 4.5), note, fontsize=6)
+
+    for column, heading in enumerate(["Tax year", "Deficiency", "Assessed"]):
+        cell(column, 0, heading)
+    cell(0, 1, "2022")
+    cell(1, 1, "4,000", "" if merged else "1")
+    cell(2, 1, "9,500")
+    cell(0, 2, "2023")
+    cell(1, 2, "5,500")
+    if not merged:
+        cell(2, 2, "18,000", "2")
+    pdf.save(path)
+    pdf.close()
+
+
+def _parsed_text(path: Path, parser: BaseParser | None = None) -> str:
+    result = (parser or PyMuPDF4LLMParser()).parse(Document(source_path=str(path), format=DocumentFormat.PDF))
+    assert result.success is True, result.error_message
+    return "\n".join(element.content for element in result.elements)
+
+
+class TestPyMuPDF4LLMSaysWhatThePageSays:
+    """Values the default parser used to change or lose."""
+
+    @pytest.mark.parametrize(
+        ("lines", "kept"),
+        [
+            (["Returned deposit 1,250.00-", "Service fee 35.00-"], ["1,250.00-", "35.00-"]),
+            (["The shares are on Schedule K-", "1 of the return."], ["Schedule K-"]),
+            (["The open years are 2019-", "2023 for this filer."], ["2019-"]),
+            (["The balance carried forward is -", "and no further entry."], ["is -"]),
+        ],
+        ids=["trailing-minus", "form-name", "range", "dash-alone"],
+    )
+    def test_a_hyphen_that_ends_a_line_is_kept(self, tmp_path: Path, lines: list[str], kept: list[str]) -> None:
+        _write_page(tmp_path / "hyphen.pdf", lines)
+
+        text = _parsed_text(tmp_path / "hyphen.pdf")
+
+        assert all(part in text for part in kept), text
+
+    def test_a_word_divided_at_a_line_end_is_still_joined(self, tmp_path: Path) -> None:
+        _write_page(tmp_path / "word.pdf", ["The court held that the exam-", "ination was enough."], leading=13)
+
+        assert "examination" in _parsed_text(tmp_path / "word.pdf")
+
+    def test_a_box_a_dot_or_a_sign_that_starts_a_line_is_not_made_a_dash(self, tmp_path: Path) -> None:
+        lines = ["■ No", "□ Yes, attach Form 8938", "● Single", "> $10,000 of assets", "† Estimated"]
+        _write_page(tmp_path / "boxes.pdf", lines, font="china-s", leading=30)
+
+        text = _parsed_text(tmp_path / "boxes.pdf")
+
+        for line in lines:
+            assert line in text, text
+
+    def test_a_footnote_number_in_a_table_is_not_joined_to_the_amount(self, tmp_path: Path) -> None:
+        _write_ruled_table(tmp_path / "notes.pdf", merged=False)
+
+        text = _parsed_text(tmp_path / "notes.pdf")
+
+        assert "|2022|4,000[1]|9,500|" in text, text
+        assert "|2023|5,500|18,000[2]|" in text
+
+    def test_a_covered_cell_takes_the_merged_cell_and_not_its_neighbour(self, tmp_path: Path) -> None:
+        _write_ruled_table(tmp_path / "merged.pdf", merged=True)
+
+        text = _parsed_text(tmp_path / "merged.pdf")
+
+        assert "|2023|5,500|9,500|" in text, text
+
+    @pytest.mark.parametrize("rotation", [90, 180, 270])
+    def test_a_rotated_cropped_page_says_what_it_shows(self, tmp_path: Path, rotation: int) -> None:
+        pdf = fitz.open()
+        page = pdf.new_page(width=612, height=792)
+        page.set_cropbox(fitz.Rect(36, 36, 576, 756))
+        page.set_rotation(rotation)
+        shown = ["Settlement summary", "Amount payable to client 48,250.00", "Fee retained (12,000.00)"]
+        for number, line in enumerate(shown):
+            at = fitz.Point(30, 60 + 30 * number) * page.derotation_matrix
+            page.insert_text(at, line, fontsize=11, rotate=rotation)
+        path = tmp_path / "cropped.pdf"
+        pdf.save(path)
+        pdf.close()
+        with fitz.open(path) as saved:
+            assert all(line in saved[0].get_text() for line in shown)
+
+        text = _parsed_text(path)
+
+        for line in shown:
+            assert line in text, text
+
+    @pytest.mark.parametrize(
+        ("note_at", "crop", "rotation"),
+        [((72, 30), (0, 60, 612, 792), 90), ((72, 770), (0, 0, 612, 740), 180), ((8, 400), (80, 0, 612, 792), 270)],
+        ids=["top-90", "bottom-180", "left-270"],
+    )
+    def test_text_cropped_away_from_a_rotated_page_is_not_added(
+        self,
+        tmp_path: Path,
+        note_at: tuple[int, int],
+        crop: tuple[int, int, int, int],
+        rotation: int,
+    ) -> None:
+        pdf = fitz.open()
+        page = pdf.new_page(width=612, height=792)
+        page.insert_text(note_at, "DRAFT", fontsize=11)
+        page.insert_text((200, 200), "The filed figure is 48,250.00", fontsize=11)
+        page.set_cropbox(fitz.Rect(*crop))
+        page.set_rotation(rotation)
+        path = tmp_path / "hidden.pdf"
+        pdf.save(path)
+        pdf.close()
+
+        text = _parsed_text(path)
+
+        assert "48,250.00" in text, text
+        assert "DRAFT" not in text
+
+    def test_the_fallback_parser_keeps_a_footnote_number_apart(self, tmp_path: Path) -> None:
+        pdf = fitz.open()
+        page = pdf.new_page()
+        page.insert_text((72, 100), "The penalty is $1,000", fontsize=11)
+        page.insert_text((72 + fitz.get_text_length("The penalty is $1,000", fontsize=11), 95.5), "1", fontsize=6)
+        path = tmp_path / "raised.pdf"
+        pdf.save(path)
+        pdf.close()
+
+        assert "$1,000[1]" in _parsed_text(path, PyMuPDFParser())
+
+    @pytest.mark.parametrize("parser", [PyMuPDF4LLMParser, PyMuPDFParser], ids=["markdown", "fallback"])
+    def test_a_value_that_only_sits_higher_than_its_label_is_not_bracketed(
+        self,
+        tmp_path: Path,
+        parser: type[BaseParser],
+    ) -> None:
+        pdf = fitz.open()
+        page = pdf.new_page()
+        xs, ys = [72, 200, 300], [100, 124, 154]
+        for y in ys:
+            page.draw_line((xs[0], y), (xs[-1], y))
+        for x in xs:
+            page.draw_line((x, ys[0]), (x, ys[-1]))
+        page.insert_text((76, 116), "Item", fontsize=10)
+        page.insert_text((204, 116), "Amount", fontsize=10)
+        # a label of two lines with the amount centred beside it, as HTML tables are printed
+        for line, y in (("Gross wages reported by", 136), ("all employers this year", 148)):
+            page.insert_text((xs[1] - 2 - fitz.get_text_length(line, fontsize=10), y), line, fontsize=10)
+        page.insert_text((xs[1] + 2, 142), "1,250.00", fontsize=10)
+        path = tmp_path / "centred.pdf"
+        pdf.save(path)
+        pdf.close()
+
+        text = _parsed_text(path, parser())
+
+        assert "1,250.00" in text, text
+        assert "[1,250.00]" not in text
+
+    def test_a_footnote_number_in_the_first_row_of_a_table_is_not_joined(self, tmp_path: Path) -> None:
+        pdf = fitz.open()
+        page = pdf.new_page()
+        xs, ys = [72, 250, 360], [100, 124, 148]
+        for y in ys:
+            page.draw_line((xs[0], y), (xs[-1], y))
+        for x in xs:
+            page.draw_line((x, ys[0]), (x, ys[-1]))
+        page.insert_text((76, 117), "Total tax due", fontsize=10)
+        page.insert_text((254, 117), "4,000", fontsize=10)
+        page.insert_text((254 + fitz.get_text_length("4,000", fontsize=10), 112.5), "1", fontsize=6)
+        page.insert_text((76, 141), "Penalty", fontsize=10)
+        page.insert_text((254, 141), "250", fontsize=10)
+        path = tmp_path / "first-row.pdf"
+        pdf.save(path)
+        pdf.close()
+
+        assert "|Total tax due|4,000[1]|" in _parsed_text(path)
+
+    def test_an_all_capitals_word_divided_at_a_line_end_is_joined(self, tmp_path: Path) -> None:
+        _write_page(tmp_path / "caps.pdf", ["ANY CLAIM FOR CONSEQUEN-", "TIAL DAMAGES IS WAIVED."], leading=13)
+
+        assert "CONSEQUENTIAL DAMAGES" in _parsed_text(tmp_path / "caps.pdf")
+
+    @pytest.mark.parametrize("rotation", [90, 270])
+    def test_a_value_typed_onto_a_rotated_cropped_page_is_whole(self, tmp_path: Path, rotation: int) -> None:
+        pdf = fitz.open()
+        page = pdf.new_page(width=612, height=792)
+        page.set_cropbox(fitz.Rect(1, 1, 611, 791))
+        page.set_rotation(rotation)
+        start = fitz.Point(72, 100) * page.derotation_matrix
+        page.insert_text(start, "Settlement summary", fontsize=11, rotate=rotation)
+        box = (fitz.Rect(72, 150, 372, 180) * page.derotation_matrix).normalize()
+        page.add_freetext_annot(box, "Paid in full 4,500.00", fontsize=11, rotate=rotation)
+        path = tmp_path / "typed.pdf"
+        pdf.save(path)
+        pdf.close()
+
+        assert "Paid in full 4,500.00" in _parsed_text(path)
+
+    @pytest.mark.parametrize("rotation", [90, 270])
+    def test_a_rotated_sheet_split_in_two_shows_only_its_own_half(self, tmp_path: Path, rotation: int) -> None:
+        pdf = fitz.open()
+        page = pdf.new_page(width=1224, height=792)
+        page.insert_text((72, 100), "Left half: amount due 100.00", fontsize=11)
+        page.insert_text((700, 100), "Right half: balance of another client 999,999.99", fontsize=11)
+        # split as tools do it: only the media box changes, and the crop box still names the whole sheet
+        pdf.xref_set_key(page.xref, "CropBox", "[0 0 1224 792]")
+        pdf.xref_set_key(page.xref, "MediaBox", "[0 0 612 792]")
+        pdf.xref_set_key(page.xref, "Rotate", str(rotation))
+        path = tmp_path / "split.pdf"
+        pdf.save(path)
+        pdf.close()
+
+        text = _parsed_text(path)
+
+        assert "amount due 100.00" in text, text
+        assert "another client" not in text
+
+    def test_a_rotated_page_under_an_inherited_crop_box_keeps_its_text(self, tmp_path: Path) -> None:
+        pdf = fitz.open()
+        page = pdf.new_page(width=612, height=792)
+        page.insert_text((72, 100), "Opening line of the schedule", fontsize=11)
+        page.insert_text((72, 760), "Closing total 48,250.00", fontsize=11)
+        pages = int(pdf.xref_get_key(page.xref, "Parent")[1].split()[0])
+        pdf.xref_set_key(pages, "CropBox", "[0 0 612 792]")
+        page.set_rotation(90)
+        path = tmp_path / "inherited.pdf"
+        pdf.save(path)
+        pdf.close()
+
+        text = _parsed_text(path)
+
+        assert "Opening line" in text, text
+        assert "48,250.00" in text
+
+    @pytest.mark.parametrize("parser", [PyMuPDF4LLMParser, PyMuPDFParser], ids=["markdown", "fallback"])
+    def test_a_raised_ordinal_is_part_of_its_word_and_a_note_after_it_is_not(
+        self,
+        tmp_path: Path,
+        parser: type[BaseParser],
+    ) -> None:
+        pdf = fitz.open()
+        page = pdf.new_page()
+        xs, ys = [72, 300], [100, 124, 148]
+        for y in ys:
+            page.draw_line((xs[0], y), (xs[-1], y))
+        for x in (72, 180, 300):
+            page.draw_line((x, ys[0]), (x, ys[-1]))
+        page.insert_text((76, 117), "Form 1040", fontsize=10)
+        page.insert_text((184, 117), "Status", fontsize=10)
+        page.insert_text((76, 141), "Filing due", fontsize=10)
+        x = 184.0
+        for part, size, y in (("April 15", 10, 141), ("th", 6, 137), ("3", 6, 137)):
+            page.insert_text((x, y), part, fontsize=size)
+            x += fitz.get_text_length(part, fontsize=size)
+        path = tmp_path / "ordinal.pdf"
+        pdf.save(path)
+        pdf.close()
+
+        text = _parsed_text(path, parser())
+
+        assert "April 15th[3]" in text, text
+
+    def test_a_damaged_page_does_not_stop_the_file_being_read(self, tmp_path: Path) -> None:
+        pdf = fitz.open()
+        for line in ("Amount payable 48,250.00", "Signed by the filer"):
+            page = pdf.new_page(width=612, height=792)
+            page.set_cropbox(fitz.Rect(1, 1, 611, 791))
+            page.set_rotation(90)
+            page.insert_text(fitz.Point(72, 100) * page.derotation_matrix, line, fontsize=11, rotate=90)
+        pdf.save(tmp_path / "two.pdf", garbage=0, deflate=False)
+        pdf.close()
+        data = (tmp_path / "two.pdf").read_bytes()
+        assert data.count(b"/Rotate 90") == 2
+        cut = data.rindex(b"/Rotate 90") + len(b"/Rotate")  # one byte of the second page's dictionary
+        (tmp_path / "damaged.pdf").write_bytes(data[:cut] + b"'" + data[cut + 1 :])
+
+        assert "48,250.00" in _parsed_text(tmp_path / "damaged.pdf")

@@ -1,0 +1,252 @@
+"""Corrections to pymupdf4llm and PyMuPDF where their Markdown says something the page does not.
+
+# #CRITICAL: Library Contract: these replace values held by pymupdf4llm 0.0.25 and PyMuPDF's table writer
+# #VERIFY: tests/test_pdf_parsers.py::TestPyMuPDF4LLMSaysWhatThePageSays fails if an upgrade undoes one
+
+Each was found on a made-up page: a minus sign or other hyphen ending a line was deleted and the next line
+joined on; a ticked box, filled dot, dagger or ">" starting a line became a list dash; a footnote number in a
+table cell was joined to the amount; a cell covered by a merged one took the value beside it instead; and a
+rotated page with a crop box lost visible text and showed cropped-away text.
+"""
+
+import html
+import logging
+import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
+
+import pymupdf
+from pymupdf import table
+
+# A private-use character that no PDF font is expected to map to. It keeps the library from removing a hyphen
+HYPHEN_MARK = "\U0010fff0"
+
+# Only characters that are bullets and nothing else. Boxes and dots can be a form's answer, ">" a threshold,
+# and a dagger or pilcrow a reference, so they stay as they are
+_BULLETS = ("- ", "* ", "\u2022", "\uf0a7", "\uf0b7")
+
+# Small raised text that is part of the word before it, not a note on it
+_PART_OF_THE_WORD = re.compile(r"\s*(?:(?:st|nd|rd|th)(?![a-z])|[\u00ae\u00a9\u2122\u2120])", re.IGNORECASE)
+
+_applied: list[bool] = []
+_plain_cells: list[Any] = []  # PyMuPDF's own cell reader, without the brackets
+
+logger = logging.getLogger(__name__)
+
+
+def apply() -> None:
+    """Put the corrections in place, once for the process."""
+    if _applied:
+        return
+    from pymupdf4llm.helpers import pymupdf_rag  # type: ignore[import-untyped]
+
+    read_lines = pymupdf_rag.get_raw_lines
+    extract_cells = table.extract_cells
+
+    def get_raw_lines(*args: Any, **kwargs: Any) -> Any:
+        lines = read_lines(*args, **kwargs)
+        _protect_hyphens(lines)
+        return lines
+
+    def bracketed_cells(textpage: Any, cell: Any, markdown: bool = False) -> Any:
+        return extract_cells(_BracketedSuperscripts(textpage, cell), cell, markdown)
+
+    pymupdf_rag.get_raw_lines = get_raw_lines
+    pymupdf_rag.bullet = _BULLETS
+    _plain_cells.append(extract_cells)
+    table.extract_cells = bracketed_cells
+    table.Table.to_markdown = _table_markdown  # type: ignore[method-assign]
+    _applied.append(True)
+
+
+def upright_cropped_pages(pdf_doc: pymupdf.Document) -> None:
+    """Make a rotated, cropped page's two boxes its visible area, before pymupdf4llm turns it upright.
+
+    PyMuPDF's ``remove_rotation``, which pymupdf4llm calls, drops the crop box of such a page or applies the old one
+    to the turned page. Only the boxes change here, so the library still draws annotations before it turns the page,
+    and the file on disk is not changed.
+    """
+    boxes = {}
+    for number in range(len(pdf_doc)):
+        with _past_damage(number):
+            page = pdf_doc[number]
+            if not page.rotation:
+                continue
+            crop, media = page.cropbox, page.mediabox
+            named = pymupdf.Rect(crop.x0, media.y1 - crop.y1, crop.x1, media.y1 - crop.y0)
+            cropped = max(abs(named[side] - media[side]) for side in range(4)) >= 0.01
+            if not cropped and not _inherited_crop_boxes(pdf_doc, page.xref):
+                continue
+            visible = named & media  # a crop box may reach past the page, which shows nothing there
+            if visible.is_empty:
+                visible = media
+            boxes[number] = "[" + " ".join(f"{value:.4f}" for value in visible) + "]"
+    if not boxes:
+        return
+    _give_each_page_its_crop_box(pdf_doc)
+    for number, box in boxes.items():
+        with _past_damage(number):
+            xref = pdf_doc.page_xref(number)
+            pdf_doc.xref_set_key(xref, "MediaBox", box)
+            pdf_doc.xref_set_key(xref, "CropBox", box)
+
+
+@contextmanager
+def _past_damage(number: int) -> Iterator[None]:
+    """Go on when a damaged object stops work on one page's boxes; the page is then read as it is."""
+    try:
+        yield
+    except Exception as error:  # MuPDF raises its own types, which derive from Exception only
+        logger.warning("Could not read the boxes of page %d (%s)", number + 1, type(error).__name__)
+
+
+def _inherited_crop_boxes(pdf_doc: pymupdf.Document, xref: int) -> list[tuple[int, str]]:
+    """The crop boxes held by the page tree above a page, each with its node, the nearest first."""
+    held: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    while True:
+        kind, parent = pdf_doc.xref_get_key(xref, "Parent")
+        if kind != "xref" or parent in seen:
+            return held
+        seen.add(parent)
+        xref = int(parent.split()[0])
+        kind, box = pdf_doc.xref_get_key(xref, "CropBox")
+        if kind != "null":
+            held.append((xref, box))
+
+
+def _give_each_page_its_crop_box(pdf_doc: pymupdf.Document) -> None:
+    """Move crop boxes from the page tree onto the pages, so that changing a page's boxes settles them."""
+    holders: set[int] = set()
+    for number in range(len(pdf_doc)):
+        with _past_damage(number):
+            xref = pdf_doc.page_xref(number)
+            held = _inherited_crop_boxes(pdf_doc, xref)
+            holders.update(node for node, _ in held)
+            if held and pdf_doc.xref_get_key(xref, "CropBox")[0] == "null":
+                pdf_doc.xref_set_key(xref, "CropBox", held[0][1])
+    for node in holders:
+        pdf_doc.xref_set_key(node, "CropBox", "null")
+
+
+def _protect_hyphens(lines: list[Any]) -> None:
+    """Mark the hyphen that ends a line, unless it divides a word: letters of one case on both sides of the break.
+
+    pymupdf4llm deletes every hyphen before a line break, which turns "1,250.00-" into "1,250.00" and "K-" over
+    "1" into "K1".
+    """
+    for place, (_, spans) in enumerate(lines):
+        text = "".join(span["text"] for span in spans).rstrip()
+        if not text.endswith("-"):
+            continue
+        below = lines[place + 1][1] if place + 1 < len(lines) else []
+        following = "".join(span["text"] for span in below).lstrip()
+        if text[-2:-1].islower() and following[:1].islower():
+            continue
+        if all(two.isalpha() and two.isupper() for two in (text[-3:-1], following[:2])):
+            continue
+        spans[-1]["text"] = spans[-1]["text"].rstrip() + HYPHEN_MARK
+
+
+def note_start(text: str) -> int:
+    """Where the note starts in small raised text: after what ends the word before it, as "th" does in "15th"."""
+    part = _PART_OF_THE_WORD.match(text)
+    return part.end() if part else 0
+
+
+def is_raised_small(span: dict[str, Any], left: float, before: tuple[float, float] | None) -> bool:
+    """Whether a raised span is smaller than the text it touches on its left, as a footnote mark is.
+
+    MuPDF also calls a span raised when it only sits higher than the first text of its line, as a value centred
+    beside a label of two lines does; brackets there would read as a negative amount. ``before`` is the size and
+    right edge of the text before the span, and ``left`` the span's own left edge.
+    """
+    if before is None or not span.get("flags", 0) & pymupdf.TEXT_FONT_SUPERSCRIPT:
+        return False
+    size, right = before
+    own = span.get("size", 0.0)
+    return bool(own < 0.9 * size and -0.5 * own < left - right < 0.25 * own)
+
+
+class _BracketedSuperscripts:
+    """A text page whose footnote marks in one cell are in brackets."""
+
+    def __init__(self, textpage: Any, cell: Any) -> None:
+        self._textpage = textpage
+        self._cell = pymupdf.Rect(cell)
+
+    def extractRAWDICT(self) -> Any:
+        data = self._textpage.extractRAWDICT()
+        for block in data["blocks"]:
+            for line in block.get("lines", []):
+                before: tuple[float, float] | None = None
+                for span in line["spans"]:
+                    chars = span["chars"]
+                    inside = [char for char in chars if char["c"].strip() and self._holds(char["bbox"])]
+                    if not inside:
+                        continue
+                    right = inside[-1]["bbox"][2]
+                    if before is not None and is_raised_small(span, inside[0]["bbox"][0], before):
+                        start = note_start("".join(char["c"] for char in chars))
+                        note = chars[start:]
+                        if any(char["c"].strip() for char in note):
+                            opened, closed = {**note[0], "c": "["}, {**note[-1], "c": "]"}
+                            span["chars"] = [*chars[:start], opened, *note, closed]
+                        before = (before[0], right)  # a mark that follows is measured against the same text
+                    else:
+                        before = (span["size"], right)
+        return data
+
+    def _holds(self, box: Any) -> bool:
+        char = pymupdf.Rect(box)
+        return bool(abs(char & self._cell) > 0.5 * abs(char))
+
+
+def _covered_cells(boxes: list[list[Any]], texts: list[list[Any]]) -> None:
+    """Give each place covered by a merged cell the text of that cell, and of no other.
+
+    PyMuPDF copies the text to the left first, so a cell spanning two rows gave its second row the value of the
+    column beside it.
+    """
+    placed = [
+        (box, text) for row, line in zip(boxes, texts, strict=True) for box, text in zip(row, line, strict=False) if box
+    ]
+    columns = len(boxes[0]) if boxes else 0
+    lefts = [min((row[n][0] for row in boxes if row[n]), default=None) for n in range(columns)]
+    for row, line in zip(boxes, texts, strict=True):
+        top = max((box[1] for box in row if box), default=None)
+        for n, box in enumerate(row):
+            left = lefts[n]
+            if box or top is None or left is None:
+                continue
+            x, y = left + 1, top + 1
+            line[n] = next((text for (x0, y0, x1, y1), text in placed if x0 <= x < x1 and y0 <= y < y1), None)
+
+
+def _bare(text: str) -> str:
+    return "".join(char for char in text if char not in "[]" and not char.isspace())
+
+
+def _table_markdown(self: Any, clean: bool = False, fill_empty: bool = True) -> str:
+    """``pymupdf.table.Table.to_markdown``, filling covered cells by where they are."""
+    boxes = [list(row.cells) for row in self.rows]
+    texts = [[table.extract_cells(self.textpage, box, markdown=True) if box else None for box in row] for row in boxes]
+    if fill_empty:
+        _covered_cells(boxes, texts)
+
+    def written(text: str) -> str:
+        return html.escape(text.replace("-", "&#45;")) if clean else text
+
+    names = list(self.header.names)
+    if not self.header.external:  # these are read apart from the cells, so a footnote mark is joined there
+        for n, box in enumerate(boxes[0][: len(names)]):
+            marked = table.extract_cells(self.textpage, box).strip() if box else ""
+            if "[" in marked and _bare(marked) == _bare(names[n] or ""):  # the same text, marks apart
+                names[n] = marked
+    names = [(name or f"Col{n + 1}").replace("\n", "<br>") for n, name in enumerate(names)]
+    output = "|" + "".join(f"{written(name)}|" for name in names) + "\n"
+    output += "|" + "|".join("---" for _ in range(self.col_count)) + "|\n"
+    for row in texts[0 if self.header.external else 1 :]:
+        output += "|" + "".join(f"{written(cell or '')}|" for cell in row) + "\n"
+    return output + "\n"
