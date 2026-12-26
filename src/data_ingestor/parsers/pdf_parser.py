@@ -426,6 +426,7 @@ class PyMuPDFParser(BaseParser):
                             warnings.append(f"Page {page_num + 1} contains {len(image_list)} images (not extracted)")
 
                 _report_gaps(pdf_doc, elements, metadata, warnings)
+            _add_form_values(Path(document.source_path), elements, metadata, warnings)
 
             processing_time = time.time() - start_time
 
@@ -602,6 +603,7 @@ class PyMuPDF4LLMParser(BaseParser):
                         "it was added from the text layer at the end of the page, outside its section "
                         "and without headings or tables",
                     )
+            _add_form_values(Path(document.source_path), elements, metadata, warnings)
 
             processing_time = time.time() - start_time
 
@@ -721,6 +723,36 @@ def _form_value_elements(path: Path) -> list[DocumentElement]:
             for field in on_page
         ]
     return elements
+
+
+def _add_form_values(
+    path: Path,
+    elements: list[DocumentElement],
+    metadata: dict[str, Any],
+    warnings: list[str],
+) -> None:
+    """Add a PDF's filled form values to what a parser read from its pages.
+
+    Call it after the gap report, which has to describe what the parser itself read.
+
+    # #CRITICAL: Data Integrity: Marker reads no field drawings, and MuPDF only what a field draws, which may
+    # be nothing or an earlier value. Nothing is added to an empty result: that makes the router try a parser
+    # that may read the pages
+    # #VERIFY: tests/unit/test_pdf_forms.py::test_every_pdf_parser_adds_the_form_values
+
+    Args:
+        path: The PDF that was parsed
+        elements: Elements the parser read; the form values are added to them
+        metadata: Result metadata; gets form_values_unread if a field with a value cannot be read
+        warnings: Result warnings; gets a line in that case
+    """
+    if not elements:
+        return
+    try:
+        elements += _form_value_elements(path)
+    except ConversionError:
+        metadata["form_values_unread"] = True
+        warnings.append("A filled form field could not be read: typed values may be missing")
 
 
 class _UnavailableOcrModel:
@@ -1080,16 +1112,7 @@ class MarkerParser(BaseParser):
                 warnings.append(server_notice)
             with closing(_open_pdf(document.source_path)) as pdf_doc:
                 _report_gaps(pdf_doc, elements, enhanced_metadata, warnings)
-            # #CRITICAL: Data Integrity: Marker reads no field drawings, so every typed value would be lost.
-            # Added after the gap report, which has to describe what Marker itself read, and only to a result
-            # that has something: an empty one makes the router try a parser that may read the pages
-            # #VERIFY: tests/unit/test_pdf_forms.py::test_marker_keeps_its_result_and_adds_the_form_values
-            if elements:
-                try:
-                    elements += _form_value_elements(Path(document.source_path))
-                except ConversionError:
-                    enhanced_metadata["form_values_unread"] = True
-                    warnings.append("A filled form field could not be read: typed values may be missing")
+            _add_form_values(Path(document.source_path), elements, enhanced_metadata, warnings)
 
             processing_time = time.time() - start_time
             logger.info(f"Marker processing completed in {processing_time:.2f}s")

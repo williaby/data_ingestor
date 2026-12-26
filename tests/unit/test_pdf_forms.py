@@ -14,7 +14,12 @@ from data_ingestor.conversion import ConversionResult, add_form_values, docling_
 from data_ingestor.core.config import Settings
 from data_ingestor.core.exceptions import ChunkingError, ConversionError, UnsupportedDocumentError
 from data_ingestor.core.models import Document, DocumentFormat, ElementType, ProcessingStatus
-from data_ingestor.parsers.pdf_parser import MarkerParser, _form_value_elements
+from data_ingestor.parsers.pdf_parser import (
+    MarkerParser,
+    PyMuPDF4LLMParser,
+    PyMuPDFParser,
+    _form_value_elements,
+)
 from data_ingestor.pipeline.chunk_job import build_document_chunk_set
 from data_ingestor.pipeline.router import DocumentRouter
 from data_ingestor.utils import pdf_forms
@@ -277,9 +282,10 @@ def test_fields_that_cannot_be_read_are_an_error(tmp_path: Path, monkeypatch: py
         raise RuntimeError
 
     monkeypatch.setattr(pdf_forms, "_read", fail)
+    path = _form(tmp_path / "form.pdf")
 
     with pytest.raises(ConversionError, match="cannot read the form values of form.pdf"):
-        read_form_values(_form(tmp_path / "form.pdf"))
+        read_form_values(path)
 
 
 def _value(page: int, label: str, value: str) -> FormValue:
@@ -309,8 +315,10 @@ def test_no_form_values_leave_the_conversion_as_it_is() -> None:
 
 
 def test_adding_values_to_an_invalid_conversion_is_an_error() -> None:
+    values = [_value(1, "wages", "48213.77")]
+
     with pytest.raises(ConversionError, match="not a valid Docling document"):
-        add_form_values({"texts": "made-up"}, [_value(1, "wages", "48213.77")])
+        add_form_values({"texts": "made-up"}, values)
 
 
 def _serve(monkeypatch: pytest.MonkeyPatch, calls: list[Path], tree: dict[str, Any] | None = None) -> None:
@@ -419,9 +427,10 @@ def test_form_values_never_stand_in_for_a_conversion_without_text(
 ) -> None:
     """A scan that OCR could not read must still be refused, not stored as a list of its fields."""
     _serve(monkeypatch, [], tree)
+    path = _form(tmp_path / "form.pdf")
 
     with pytest.raises(ChunkingError, match="no indexable text"):
-        _build(_form(tmp_path / "form.pdf"))
+        _build(path)
 
 
 def test_a_page_count_beyond_the_pages_does_not_fail_the_document(tmp_path: Path) -> None:
@@ -432,6 +441,30 @@ def test_a_page_count_beyond_the_pages_does_not_fail_the_document(tmp_path: Path
         document.save(path)
 
     assert _listed(path) == [(1, "wages", "48213.77")]
+
+
+def test_a_value_held_above_a_loop_of_parents_is_not_dropped_quietly(tmp_path: Path) -> None:
+    def hang_from_a_loop(document: Any, xref: int) -> None:
+        parent, grandparent = document.get_new_xref(), document.get_new_xref()
+        document.update_object(parent, f"<< /T (inner) /Parent {grandparent} 0 R /Kids [{xref} 0 R] >>")
+        document.update_object(grandparent, f"<< /T (outer) /FT /Tx /V (4471.90) /Parent {parent} 0 R >>")
+        document.xref_set_key(xref, "Parent", f"{parent} 0 R")
+        document.xref_set_key(xref, "V", "null")
+
+    path = _form(tmp_path / "loop.pdf", edit=hang_from_a_loop)
+
+    with pytest.raises(ConversionError, match="cannot read the form values"):
+        read_form_values(path)
+
+
+def test_a_membership_of_no_layers_hides_nothing(tmp_path: Path) -> None:
+    def add_to_nothing(document: Any, xref: int) -> None:
+        document.add_ocg("made-up layer")
+        membership = document.get_new_xref()
+        document.update_object(membership, "<< /Type /OCMD /OCGs [] >>")
+        document.xref_set_key(xref, "OC", f"{membership} 0 R")
+
+    assert _listed(_form(tmp_path / "form.pdf", edit=add_to_nothing)) == [(1, "wages", "48213.77")]
 
 
 @pytest.mark.parametrize("value", ["", "48213.77"], ids=["empty", "filled"])
@@ -579,6 +612,20 @@ def _marker(monkeypatch: pytest.MonkeyPatch, markdown: str) -> MarkerParser:
     output = MagicMock(markdown=markdown, images={}, metadata={})
     monkeypatch.setattr(parser, "_process_without_llm", lambda *_args, **_kwargs: output)
     return parser
+
+
+@pytest.mark.parametrize("parser", [PyMuPDFParser, PyMuPDF4LLMParser])
+def test_every_pdf_parser_adds_the_form_values(tmp_path: Path, parser: type[PyMuPDFParser]) -> None:
+    """MuPDF reads what a field draws, so a value with no drawing is only in the list."""
+    path = _form(tmp_path / "form.pdf", edit=_set("AP", "null"))
+    source = Document(source_path=str(path), format=DocumentFormat.PDF)
+
+    result = parser().parse(source)
+
+    assert result.success is True, result.error_message
+    contents = [element.content for element in result.elements]
+    assert contents[-2:] == ["Form field values (page 1)", "wages: 48213.77"]
+    assert any("Made-up wage statement" in content for content in contents[:-2])
 
 
 def test_marker_keeps_its_result_and_adds_the_form_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

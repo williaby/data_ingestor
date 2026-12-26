@@ -6,7 +6,9 @@ may not have or may not have brought up to date, and Marker reads no field drawi
 
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +30,7 @@ _PUSHBUTTON = 1 << 16
 _PLAIN_ON_STATES = ("Yes", "On", "1")
 _BAD_BYTE = re.compile("[\udc80-\udcff]")  # a byte of a name that is not UTF-8, as MuPDF hands it over
 _PAGE_SIZE = (0, 0, 612, 792)  # what viewers take for a page that does not say how large it is
+_PARENTS = 64  # how far up a field's parents are searched for a value
 
 
 @dataclass(frozen=True)
@@ -104,48 +107,65 @@ def _read(document: Any) -> list[FormValue]:
     listed_groups: set[int] = set()  # radio groups with no drawing to say which button is chosen
     values: list[FormValue] = []
     for number in range(document.page_count):
-        try:
-            page_object = mupdf.pdf_lookup_page_obj(pdf, number)
-        except Exception:
-            # A page tree that counts more pages than it holds: converters read the pages that are there
-            logger.warning("Page %d of the PDF could not be looked up for form fields", number + 1)
-            continue
-        annots = mupdf.pdf_dict_gets(page_object, "Annots")
-        page = None  # loaded once: loading lays out every field that has no drawing
-        on_page: list[FormValue] = []
-        for index in range(mupdf.pdf_array_len(annots)):
-            widget = mupdf.pdf_array_get(annots, index)
-            try:
-                if mupdf.pdf_to_name(mupdf.pdf_dict_gets(widget, "Subtype")) != "Widget":
-                    continue
-                if _hidden(pdf, widget):
-                    continue
-                page = page or document[number]
-                box = _shown_box(widget, page_object, page)
-                if box is None:
-                    continue
-                held = _held(widget, listed_groups)
-            except Exception:
-                # #CRITICAL: Data Integrity: a broken field that holds nothing must not fail a document that
-                # converts well, and one that holds a value must not be dropped without saying so
-                # #VERIFY: tests/unit/test_pdf_forms.py::test_a_broken_field_fails_only_if_it_holds_a_value
-                if _holds_value(widget):
-                    raise
-                continue
-            if held is not None:
-                on_page.append(FormValue(number + 1, held[0], held[1], box))
-        values += sorted(on_page, key=lambda item: (item.box[1], item.box[0]))
+        values += _page_values(pdf, document, number, listed_groups)
     return values
 
 
-def _holds_value(widget: Any) -> bool:
-    """True unless a widget and its field are plainly empty; looks no further up, which may loop."""
-    for node in (widget, mupdf.pdf_dict_gets(widget, "Parent")):
-        value = mupdf.pdf_dict_gets(node, "V")
-        if mupdf.pdf_is_null(value) or mupdf.pdf_to_name(value) == "Off":
+def _page_values(pdf: Any, document: Any, number: int, listed_groups: set[int]) -> list[FormValue]:
+    """The values of one page's fields, top to bottom."""
+    try:
+        page_object = mupdf.pdf_lookup_page_obj(pdf, number)
+    except Exception:
+        # A page tree that counts more pages than it holds: converters read the pages that are there
+        logger.warning("Page %d of the PDF could not be looked up for form fields", number + 1)
+        return []
+    annots = mupdf.pdf_dict_gets(page_object, "Annots")
+    # Loaded once, and only for a field that may show: loading lays out every field that has no drawing
+    page = cache(lambda: document[number])
+    found: list[FormValue] = []
+    for index in range(mupdf.pdf_array_len(annots)):
+        widget = mupdf.pdf_array_get(annots, index)
+        try:
+            listed = _listed(pdf, widget, page_object, page, listed_groups)
+        except Exception:
+            # #CRITICAL: Data Integrity: a broken field that holds nothing must not fail a document that
+            # converts well, and one that holds a value must not be dropped without saying so
+            # #VERIFY: tests/unit/test_pdf_forms.py::test_a_broken_field_fails_only_if_it_holds_a_value
+            if _holds_value(widget):
+                raise
             continue
-        if not mupdf.pdf_is_string(value) or mupdf.pdf_to_text_string(value):
+        if listed is not None:
+            label, value, box = listed
+            found.append(FormValue(number + 1, label, value, box))
+    return sorted(found, key=lambda item: (item.box[1], item.box[0]))
+
+
+def _listed(
+    pdf: Any,
+    widget: Any,
+    page_object: Any,
+    page: Callable[[], Any],
+    listed_groups: set[int],
+) -> tuple[str, str, tuple[float, float, float, float]] | None:
+    """The label, value and place to list for an annotation, or None if it gives nothing to list."""
+    if mupdf.pdf_to_name(mupdf.pdf_dict_gets(widget, "Subtype")) != "Widget" or _hidden(pdf, widget):
+        return None
+    box = _shown_box(widget, page_object, page())
+    if box is None:
+        return None
+    held = _held(widget, listed_groups)
+    return None if held is None else (*held, box)
+
+
+def _holds_value(widget: Any) -> bool:
+    """True unless a widget and the fields above it are plainly empty."""
+    node = widget
+    for _ in range(_PARENTS):  # bounded: the chain of parents may loop
+        value = mupdf.pdf_dict_gets(node, "V")
+        empty = mupdf.pdf_is_null(value) or mupdf.pdf_to_name(value) == "Off"
+        if not empty and (not mupdf.pdf_is_string(value) or mupdf.pdf_to_text_string(value)):
             return True
+        node = mupdf.pdf_dict_gets(node, "Parent")
     return False
 
 
@@ -154,6 +174,13 @@ def _hidden(pdf: Any, widget: Any) -> bool:
     if mupdf.pdf_to_int(mupdf.pdf_dict_gets(widget, "F")) & _UNSEEN:
         return True
     layer = mupdf.pdf_dict_gets(widget, "OC")
+    members = mupdf.pdf_dict_gets(layer, "OCGs")
+    if (
+        mupdf.pdf_is_array(members)
+        and not mupdf.pdf_array_len(members)
+        and mupdf.pdf_is_null(mupdf.pdf_dict_gets(layer, "VE"))
+    ):
+        return False  # a membership of no layers has no effect, though MuPDF calls it hidden
     # Both the default state of the layers and what they say about viewing: either one can hide
     return mupdf.pdf_is_dict(layer) and any(
         mupdf.pdf_is_ocg_hidden(pdf, mupdf.PdfResourceStack(), usage, layer) for usage in ("View", "")
@@ -196,31 +223,37 @@ def _held(widget: Any, listed_groups: set[int]) -> tuple[str, str] | None:
 
 def _ticked(widget: Any, flags: int, listed_groups: set[int]) -> tuple[Any, str] | None:
     """For a ticked button, what to take its label from and what to say of it; None if it is not ticked."""
-    labelled = widget
     # #CRITICAL: Data Integrity: where a button of the field is drawn ticked, the drawings say which are
     # chosen, as buttons can share a name for it. With none drawn so, the field's value is all there is
     # #VERIFY: tests/unit/test_pdf_forms.py::test_the_drawing_says_which_button_is_ticked
     if any(_drawn_state(button) for button in _buttons(widget)):
-        chosen = _drawn_state(widget)
-        if not chosen:
-            return None
+        labelled, state = widget, _drawn_state(widget)
     else:
-        chosen = mupdf.pdf_field_value(widget)
-        states = _on_states(widget)
-        if chosen in ("", "Off") or (states and chosen not in states):
-            return None  # not ticked, or another button of the group is
-        if not states and flags & _RADIO:
-            parent = mupdf.pdf_dict_gets(widget, "Parent")
-            group = mupdf.pdf_to_num(parent) or mupdf.pdf_to_num(widget)
-            if group in listed_groups:
-                return None
-            listed_groups.add(group)
-            labelled = parent if mupdf.pdf_is_dict(parent) else widget
+        labelled, state = _stored_tick(widget, flags, listed_groups)
+    if not state:
+        return None
     # A box with one state is just ticked. Where the field has several, the state says which choice it is
-    several = len({state for button in _buttons(widget) for state in _on_states(button)}) > 1
-    chosen = _option(widget, chosen)
+    several = len({name for button in _buttons(widget) for name in _on_states(button)}) > 1
+    chosen = _option(widget, state)
     plain = chosen in _PLAIN_ON_STATES and not flags & _RADIO and not several
     return labelled, "selected" if plain else f"selected ({chosen})"
+
+
+def _stored_tick(widget: Any, flags: int, listed_groups: set[int]) -> tuple[Any, str]:
+    """What the field's value says of a button: what to label it by, and its ticked state or ""."""
+    state = mupdf.pdf_field_value(widget)
+    states = _on_states(widget)
+    if state in ("", "Off") or (states and state not in states):
+        return widget, ""  # not ticked, or another button of the group is
+    if states or not flags & _RADIO:
+        return widget, state
+    # A radio group with no drawing to say which button is chosen is listed once, by the group
+    parent = mupdf.pdf_dict_gets(widget, "Parent")
+    group = mupdf.pdf_to_num(parent) or mupdf.pdf_to_num(widget)
+    if group in listed_groups:
+        return widget, ""
+    listed_groups.add(group)
+    return parent if mupdf.pdf_is_dict(parent) else widget, state
 
 
 def _buttons(widget: Any) -> list[Any]:
