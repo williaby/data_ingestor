@@ -1,7 +1,6 @@
 """Guard that keeps document text on the machine when an LLM endpoint is configured."""
 
 import ipaddress
-import ssl
 from urllib.parse import urlparse
 
 import httpx
@@ -44,8 +43,8 @@ def local_http_client() -> httpx.Client:
     # #CRITICAL: Privacy: requests to the model carry page text, page images and the API key
     # #VERIFY: tests/unit/test_marker_llm_guard.py::test_a_proxy_in_the_environment_does_not_get_the_requests
     """
-    # Without trust_env httpx no longer reads SSL_CERT_FILE itself; the default context still does
-    return httpx.Client(trust_env=False, follow_redirects=False, verify=ssl.create_default_context())
+    # With its own transport httpx mounts no proxy, and the transport still reads SSL_CERT_FILE
+    return httpx.Client(transport=httpx.HTTPTransport(), follow_redirects=False)
 
 
 def require_local_llm_endpoint(url: str | None) -> None:

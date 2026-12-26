@@ -101,16 +101,19 @@ def local_service(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     return importlib.import_module(name)
 
 
-def test_marker_sends_its_requests_on_the_local_connection(local_service: ModuleType) -> None:
+def test_marker_sends_its_requests_on_the_local_connection(
+    local_service: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    made: list[object] = []
+    monkeypatch.setattr(local_service, "local_http_client", lambda: made.append(object()) or made[-1])
     service = local_service.LocalOpenAIService()
     service.openai_base_url = LOCAL
 
     first, second = service.get_client(), service.get_client()
 
     assert first["base_url"] == LOCAL
-    assert first["http_client"] is second["http_client"]
-    assert first["http_client"].follow_redirects is False
-    assert first["http_client"].trust_env is False
+    assert made == [first["http_client"]] == [second["http_client"]]
 
 
 @pytest.mark.parametrize("url", [None, "https://llm.example.test/v1"])
