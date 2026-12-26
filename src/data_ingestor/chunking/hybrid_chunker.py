@@ -97,9 +97,13 @@ _WORD_BULLETS = {
 
 _MAX_RESPLIT_ATTEMPTS = 3
 _MAX_ROWS_ABOVE_HEADER = 2  # title rows above the first marked row that are taken into the header
-# Numbers that name something in a label and are no amount: a year, or a form, schedule, part or section
-_NAMING_NUMBER_RE = re.compile(r"\b(?:(?:19|20)\d\d|(?:form|schedule|part|section)\s+\d+)\b", re.IGNORECASE)
-_TOTAL_RE = re.compile(r"\W*(?:(?:sub|grand)[\s-]*)?(?:total|balance)", re.IGNORECASE)
+# Numbers that name something in a label and are no amount: a form, schedule, part or section, and a year where
+# the label is nothing but years or says that it is one
+_NAMING_NUMBER_RE = re.compile(r"\b(?:form|schedule|part|section)\s+\d+\b", re.IGNORECASE)
+_YEAR_RE = re.compile(r"\b(?:19|20)\d\d\b")
+_YEAR_WORD_RE = re.compile(r"\b(?:year|tax|fy)\b", re.IGNORECASE)
+# A total, or a line that closes what is above it
+_TOTAL_RE = re.compile(r"\b(?:sub)?totals?\b|^\W*(?:balance|net)\b", re.IGNORECASE)
 _MAX_GROUP_LABEL = 80  # characters; a longer "label" is a note
 _MAX_GROUP_ROWS = 3  # a group and its subgroups
 _GROUP_SHARE = 4  # the group rows may take this fraction of a part's room, at most
@@ -271,23 +275,32 @@ def _labelled_cells(before: list[str], header: str, data: list[str], after: list
 def _heads_group(cell: TableCell, text: str) -> bool:
     """Whether a cell that is alone in its row names a group of the rows under it, and holds no value."""
     rest = _NAMING_NUMBER_RE.sub("", text)
+    if _YEAR_WORD_RE.search(text) or not any(char.isalpha() for char in text):
+        rest = _YEAR_RE.sub("", rest)
     return (
         cell.row_section
         and not cell.column_header
         and cell.row_span == 1
         and cell.start_col_offset_idx == 0
         and len(text) <= _MAX_GROUP_LABEL
-        and not _TOTAL_RE.match(text)
+        and not _TOTAL_RE.search(text)
         and not any(char.isdigit() or unicodedata.category(char) == "Sc" for char in rest)
     )
+
+
+def _once(row: str) -> str:
+    """A group row with its label written once: the serializer writes a spanning cell into each column it covers."""
+    cells = _cells(row)
+    label = next(cell for cell in cells if cell)
+    return "| " + " | ".join([label, *[""] * (len(cells) - 1)]) + " |"
 
 
 def _group_rows(table: TableData, rows: list[str]) -> list[list[str]]:
     """For each data row of a table, the group rows ("2023") that a part starting at that row must repeat.
 
     Group rows with nothing between them are kept together, as a group and its subgroup. The table model
-    gives them no level, so a later group row replaces them all. Any other row with a single text may be a
-    group row that the model did not mark, so it ends the group, and so does a total.
+    gives them no level, so a later group row replaces them all. A row that may head something else ends the
+    group: one with a single text or with no number, or one the model marked as a heading. So does a total.
     """
     grid = table.grid
     group: list[str] = []
@@ -302,12 +315,17 @@ def _group_rows(table: TableData, rows: list[str]) -> list[list[str]]:
         texts = [text for text in _cells(line) if text]
         alone = next(iter(filled.values())) if len(filled) == 1 and len(set(texts)) == 1 else None
         is_group_row = alone is not None and table.num_cols > 1 and _heads_group(*alone)
-        if alone and not (is_group_row and after_group_row):
+        heading = (
+            alone is not None
+            or any(cell.row_section or cell.column_header for cell, _ in filled.values())
+            or (bool(texts) and not any(char.isdigit() for text in texts for char in text))
+        )
+        if heading and not (is_group_row and after_group_row):
             group = []
         above.append(group)
         if is_group_row:
-            group = [*group, line][-_MAX_GROUP_ROWS:]
-        elif texts and _TOTAL_RE.match(texts[0]):
+            group = [*group, _once(line)][-_MAX_GROUP_ROWS:]
+        elif texts and _TOTAL_RE.search(texts[0]):
             group = []  # what follows a total is not shown as part of its group
         after_group_row = is_group_row
     return above

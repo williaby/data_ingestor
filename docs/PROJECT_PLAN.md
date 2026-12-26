@@ -107,12 +107,12 @@ this role and are not on the Chunk path. Whether they stay is not decided here.
 
 - A split table repeats a group row only if the table model marked it, it is alone in its row and in the first
   column, it is a short label with no currency sign and no number but a year or a form, schedule, part or section
-  number, and it leaves room for the rows. It is not repeated where a table is written one value per line. A total
-  or any other row with a single text ends the group, so no group row is repeated after it until the next marked
-  one.
+  number, and it leaves room for the rows. It is not repeated where a table is written one value per line. A total,
+  a net or balance line, a row the model marked as a heading, a row of words only and any other row with a single
+  text end the group, so no group row is repeated after one until the next marked one.
 - A later group row replaces the earlier ones, so a later subgroup is repeated without its parent group. A group row
-  that the model did not mark and read as two or more texts does not end the group above it, so a later part can show
-  the wrong group.
+  that the model did not mark, read as two or more texts of which one has a number, does not end the group above it,
+  so a later part can show the wrong group.
 - There is no reference (golden) set for the chunker, so a change in chunk quality cannot be measured.
 - `chunk_tokenizer_revision` is unset by default, so a new tokenizer release can move chunk boundaries.
 

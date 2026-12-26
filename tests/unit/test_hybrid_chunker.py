@@ -512,6 +512,7 @@ def test_marked_row_with_a_value_beside_its_label_is_not_repeated() -> None:
         "Rate 37%",
         "Fee $.75",
         "Kept \u20ac",
+        "Refund applied 2031",
     ],
 )
 def test_marked_row_that_holds_a_value_is_not_repeated(label: str) -> None:
@@ -542,6 +543,37 @@ def test_rows_after_a_total_are_not_shown_as_part_of_its_group() -> None:
     later = [lines for lines in chunks if lines[lines.index("| - | - |") + 1].startswith("| withheld")]
     assert later
     assert not any("Long term" in line for lines in later for line in lines)
+
+
+@pytest.mark.parametrize(
+    "heading",
+    [
+        ["\u00a7Long term", "\u00a7Report on Part II"],
+        ["\u00a7Long term", "\u00a724,310.00"],
+        ["Long term", "Date sold"],
+        ["Short-term total", "9,999.00"],
+        ["Net increase", "9,999.00"],
+    ],
+    ids=["marked-with-a-note", "marked-with-a-subtotal", "words-only", "a-total-that-says-so-last", "a-net-line"],
+)
+def test_a_later_heading_or_total_in_two_cells_ends_the_group(heading: list[str]) -> None:
+    """The rows below belong to something else, or to no group: the earlier label must not be put over them."""
+    rows = [["Item", "Amount"], ["\u00a7Short term", ""], *_items("short"), heading, *_items("later")]
+
+    chunks = _sectioned_table_chunks(rows, cap=40)
+
+    later = [lines for lines in chunks if lines[lines.index("| - | - |") + 1].startswith("| later")]
+    assert later
+    assert not any("Short term" in line for lines in later for line in lines)
+
+
+def test_a_repeated_group_row_writes_its_label_once() -> None:
+    rows = [["Item", "Amount"], ["\u00a7Short term"], *_items("short")]
+
+    chunks = _sectioned_table_chunks(rows, cap=40)
+
+    assert len(chunks) > 1
+    assert all(sum(line.count("Short term") for line in lines) == 1 for lines in chunks[1:])
 
 
 def test_a_long_note_marked_as_a_group_row_is_not_repeated() -> None:
