@@ -1091,6 +1091,17 @@ class MarkerParser(BaseParser):
             images = output.images
             metadata = output.metadata
 
+            llm_failure = None
+            if failed := metadata.get("llm_failed_requests"):
+                answered = metadata.get("llm_answered_requests", 0)
+                llm_failure = (
+                    f"{failed} of {failed + answered} requests to the local LLM server got no usable answer: "
+                    "those corrections are missing from the output (see the log)"
+                )
+                logger.warning(llm_failure)
+                if not answered:
+                    llm_model_used = None
+
             # Convert markdown to elements
             elements = self._markdown_to_elements(full_text)
 
@@ -1129,6 +1140,8 @@ class MarkerParser(BaseParser):
             warnings: list[str] = []
             if server_notice:
                 warnings.append(server_notice)
+            if llm_failure:
+                warnings.append(llm_failure)
             with closing(_open_pdf(document.source_path)) as pdf_doc:
                 _report_gaps(pdf_doc, elements, enhanced_metadata, warnings)
             _add_form_values(Path(document.source_path), elements, enhanced_metadata, warnings)
@@ -1228,6 +1241,8 @@ class MarkerParser(BaseParser):
         # lock, which can crash the whole process on a document with two tables. One call at a time.
         # #VERIFY: tests/unit/test_marker_llm_guard.py::test_local_endpoint_is_passed_to_marker_and_no_hosted_url_remains
         config["max_concurrency"] = 1
+        requests: Counter[str] = Counter()
+        config["request_counts"] = requests  # filled by LocalOpenAIService
 
         # Create ConfigParser and converter
         config_parser = ConfigParser(config)
@@ -1243,7 +1258,11 @@ class MarkerParser(BaseParser):
 
         for attempt in range(max_retries):
             try:
-                return converter(source_path)
+                output = converter(source_path)
+                if requests["failed"]:
+                    output.metadata["llm_failed_requests"] = requests["failed"]
+                    output.metadata["llm_answered_requests"] = requests["answered"]
+                return output
 
             except Exception as e:
                 error_str = str(e).lower()

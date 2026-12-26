@@ -78,6 +78,9 @@ this role and are not on the Chunk path. Whether they stay is not decided here.
 
 ### Input
 
+- A document store run of more than 200 documents reads the listing in pages. If one document is deleted and
+  another created between two page requests, one document can be left out without a message. A later run without
+  `--updated-since` picks it up.
 - DOCX, HTML and plain text give no page numbers, so they cannot be chunked.
 - A dynamic XFA form cannot be chunked: its pages only say to open it in another viewer.
 - A tick or selection that is only a drawn shape, with no form field, is not listed with the field values.
@@ -120,8 +123,9 @@ this role and are not on the Chunk path. Whether they stay is not decided here.
 - A scanned page that carries only a digital stamp counts as having text and is not flagged.
 - A result marked as needing review still exits 0.
 - A Marker LLM endpoint that is not on this machine drops Marker without any message.
-- A local LLM server that is down or rejects requests goes unnoticed: Marker finishes without it, the fallback model
-  is not tried, and the result still reports `llm_enhanced`.
+- When a local LLM server is down or rejects requests, Marker finishes without those corrections and the fallback
+  model is not tried. The result carries a warning, and reports `llm_enhanced` as false when no request was answered.
+  It still exits 0 and is not marked as needing review.
 
 ### Benchmarks
 
