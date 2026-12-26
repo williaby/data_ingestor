@@ -119,6 +119,10 @@ Marker's optional LLM mode needs `MARKER_USE_LLM=true`, a server on the same mac
 not read from `.env`. With any other host Marker is not used, so document text does not leave the machine. `process`
 and `health` then run the PyMuPDF parsers without saying why.
 
+With a CUDA GPU, Marker also sends page images to a local OCR server of its own (Surya). It is used only when it is
+on this machine and no proxy setting applies to it, so behind a proxy put `localhost` and `127.0.0.1` in `NO_PROXY`.
+Otherwise Marker reads pages with its in-process OCR and says so in a warning.
+
 ## Python API
 
 ```python
