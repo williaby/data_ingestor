@@ -10,12 +10,14 @@ rotated page with a crop box lost visible text and showed cropped-away text; and
 or amount set in two sizes or styles, as small capitals and small cents are.
 """
 
+import functools
 import html
 import logging
 import re
 import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
+from itertools import pairwise
 from typing import Any
 
 import pymupdf
@@ -166,20 +168,22 @@ def _join_touching(textpage: Any, lines: list[Any]) -> None:
     pymupdf4llm joins touching spans only if their sizes and styles are equal, and puts a space between all others:
     "D EFENDANT" for small capitals, "$1,234 .56" for small cents. The spans stay separate, so each keeps its link.
     """
-    spaces: dict[tuple[int, int], list[Any]] | None = None
+    spaces = functools.cache(functools.partial(_spaces, textpage))  # read only if two spans touch
     for _, spans in lines:
-        left: dict[str, Any] | None = None  # the span before
-        run = ""  # what that span reads together with the spans joined to it
-        for span in spans:
+        run = spans[0]["text"] if spans else ""  # what the span before reads together with the spans joined to it
+        for left, span in pairwise(spans):
             text = span["text"]
-            if left is not None and _touch(left, span, run):
-                spaces = _spaces(textpage) if spaces is None else spaces
-                on_the_line = spaces.get((span["block"], span["line"]), [])
-                if not any(_between(space, left["bbox"], span["bbox"]) for space in on_the_line):
-                    span["text"] = (_SAME_MARK if _markup(left) == _markup(span) else _JOIN_MARK) + text
-                    left, run = span, run + text
-                    continue
-            left, run = span, text
+            if _touch(left, span, run) and not _spaced(spaces(), left, span):
+                span["text"] = (_SAME_MARK if _markup(left) == _markup(span) else _JOIN_MARK) + text
+                run += text
+            else:
+                run = text
+
+
+def _spaced(spaces: dict[tuple[int, int], list[Any]], left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """Whether a run of white space lies between two spans of a line."""
+    on_the_line = spaces.get((right["block"], right["line"]), [])
+    return any(_between(space, left["bbox"], right["bbox"]) for space in on_the_line)
 
 
 def _spaces(textpage: Any) -> dict[tuple[int, int], list[Any]]:
