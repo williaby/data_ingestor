@@ -569,7 +569,7 @@ See section 4 of [docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md). In short:
 
 ### GPU Configuration
 Marker uses a GPU when one is present:
-- Force CPU mode: `export CUDA_VISIBLE_DEVICES=""`
+- Force CPU mode: `export TORCH_DEVICE=cpu`
 
 ### Benchmark Dataset Setup
 DocLayNet dataset:

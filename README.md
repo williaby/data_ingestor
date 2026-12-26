@@ -36,7 +36,7 @@ uv sync
 
 # Adds the Marker PDF parser for `process` (downloads model weights on first use)
 uv sync --extra advanced-pdf
-export CUDA_VISIBLE_DEVICES=""   # optional: force Marker onto the CPU
+export TORCH_DEVICE=cpu   # optional: Marker's CPU mode, also on a machine with a GPU
 ```
 
 ## Chunk documents
@@ -120,8 +120,9 @@ not read from `.env`. With any other host Marker is not used, so document text d
 and `health` then run the PyMuPDF parsers without saying why.
 
 With a CUDA GPU, Marker also sends page images to a local OCR server of its own (Surya). It is used only when it is
-on this machine and no proxy setting applies to it, so behind a proxy put `localhost` and `127.0.0.1` in `NO_PROXY`.
-Otherwise Marker reads pages with its in-process OCR and says so in a warning.
+on this machine and no proxy setting applies to it, so behind a proxy put `localhost` and `127.0.0.1` in `NO_PROXY`
+(in the environment: a line in `.env` does not set it). Otherwise Marker reads pages with its in-process OCR and says
+so in a warning.
 
 ## Python API
 

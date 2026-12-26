@@ -100,14 +100,16 @@ this role and are not on the Chunk path. Whether they stay is not decided here.
 
 ### The `process` command
 
-- Marker, the first-choice parser when installed, drops running headers and footers, and fails on a PDF that has a
-  blank page.
+- Marker, the first-choice parser when installed, drops running headers and footers. In its CPU mode a made-up
+  letter also lost a sideways margin stamp and fine print, with no warning.
+- Marker's CPU mode fails on a PDF with a blank page, or a page with no text it can use (a drawn line is enough).
+  PyMuPDF4LLM then takes over. It does not read scanned words, so the result needs review, or the run fails when no
+  page has text.
 - Without Marker (the default install), `process` outputs invisible text in a PDF text layer. Searchable scans need
   this. It also means text under a black box comes through, with no warning. Hidden lines that PyMuPDF4LLM leaves out
   are added at the end of their page and mark the result as needing review. With Marker installed, hidden lines and
   blacked-out text on made-up pages were dropped with no warning, while a searchable scan kept its text. This does
-  not hold when Marker fails on a file (a blank page, or a page of only hidden text with no picture, is enough):
-  PyMuPDF4LLM then takes over and outputs that text.
+  not hold when Marker fails on a file, as above: PyMuPDF4LLM then takes over and outputs that text.
 - A scanned page that carries only a digital stamp counts as having text and is not flagged.
 - A result marked as needing review still exits 0.
 - A Marker LLM endpoint that is not on this machine drops Marker without any message.
