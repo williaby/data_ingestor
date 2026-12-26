@@ -540,6 +540,36 @@ def _cited(doc: DoclingDocument, cap: int = 64) -> list[tuple[str, int, int, lis
     return [(c.content, c.start_page, c.end_page, c.metadata["section_hierarchy"]) for c in chunks]
 
 
+def test_list_items_have_their_own_markers_and_no_others() -> None:
+    """An invented number would read as a clause number of the document; a dropped tick changes the answer."""
+    doc = blank_docling(pages=1)
+    group = doc.add_list_group()
+    for marker, text in (
+        ("1.", "The trustee distributes income."),
+        ("", "(a) First to the spouse."),
+        ("", "(b) Then to the children."),
+        ("\u2713", "Federal return"),
+        ("\u2717", "State return"),
+        ("\uf0b7", "Word bullet"),
+        ("\u2022", "plain bullet"),
+        ("\u25cf", "Chosen option"),
+    ):
+        doc.add_list_item(text=text, marker=marker, parent=group, prov=page_prov(1))
+
+    text = "\n".join(content for content, _, _, _ in _cited(doc))
+
+    assert text.splitlines() == [
+        "1. The trustee distributes income.",
+        "(a) First to the spouse.",
+        "(b) Then to the children.",
+        "\u2713 Federal return",
+        "\u2717 State return",
+        "- Word bullet",
+        "- plain bullet",
+        "\u25cf Chosen option",
+    ]
+
+
 def test_text_inside_a_picture_reaches_a_chunk_with_its_page() -> None:
     doc = blank_docling(pages=2)
     heading = doc.add_heading("Wages", prov=page_prov(1))

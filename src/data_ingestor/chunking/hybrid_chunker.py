@@ -32,6 +32,7 @@ from docling_core.transforms.serializer.markdown import (
     MarkdownKeyValueSerializer,
     MarkdownParams,
     MarkdownTableSerializer,
+    OrigListItemMarkerMode,
 )
 from docling_core.types.doc import (
     DocItem,
@@ -43,6 +44,7 @@ from docling_core.types.doc import (
     GraphLinkLabel,
     ImageRefMode,
     KeyValueItem,
+    ListItem,
     NodeItem,
     SectionHeaderItem,
     TableCell,
@@ -76,6 +78,10 @@ DOCUMENT_METADATA_FIELDS = (
 # must never become a silent None that a downstream filter reads as "not restricted".
 _REQUIRED_TEXT_FIELDS = ("sha256", "entity_id")
 _REQUIRED_FLAG_FIELDS = ("is_confidential", "consent_on_file")
+
+# List markers that say nothing but "item", written as a dash. Filled and empty circles and boxes are not
+# among them: forms use those to show what was chosen
+_PLAIN_BULLETS = frozenset("*+\u2022\u2023\u2043\u2219\u25e6\u00b7\uf0a7\uf0b7")
 
 _MAX_RESPLIT_ATTEMPTS = 3
 _MAX_ROWS_ABOVE_HEADER = 2  # title rows above the first marked row that are taken into the header
@@ -186,6 +192,11 @@ class _ChunkSerializerProvider(ChunkingSerializerProvider):
             escape_html=False,
             compact_tables=True,
             traverse_pictures=True,  # OCR text of scanned or misclassified regions sits under pictures
+            # #CRITICAL: Data Integrity: by default an item without a marker gets a dash or a number counted
+            # from its place, so "(a)" under clause 1 read "2. (a)", and a tick or cross marker became a dash
+            # #VERIFY: tests/unit/test_hybrid_chunker.py::test_list_items_have_their_own_markers_and_no_others
+            ensure_valid_list_item_marker=False,
+            orig_list_item_marker_mode=OrigListItemMarkerMode.ALWAYS,
         )
         return _DocSerializer(
             doc=doc,
@@ -359,6 +370,13 @@ def _keep_undecoded_formulas(doc: DoclingDocument) -> None:
     for item in doc.texts:
         if isinstance(item, FormulaItem) and not item.text.strip():
             item.text = item.orig
+
+
+def _write_plain_bullets_as_dashes(doc: DoclingDocument) -> None:
+    """Give a list item whose marker is only a bullet the Markdown one, as the serializer writes markers as they are."""
+    for item in doc.texts:
+        if isinstance(item, ListItem) and item.marker in _PLAIN_BULLETS:
+            item.marker = "-"
 
 
 def _demote_headings_in_pictures(doc: DoclingDocument) -> None:
@@ -579,6 +597,7 @@ class HybridDocumentChunker:
             docling_doc = DoclingDocument.model_validate(raw)
             _keep_undecoded_formulas(docling_doc)
             _use_plain_line_breaks(docling_doc)
+            _write_plain_bullets_as_dashes(docling_doc)
             _demote_headings_in_pictures(docling_doc)
             _repair_table_headers(docling_doc)
         except TREE_ERRORS:
