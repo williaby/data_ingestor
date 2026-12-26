@@ -389,7 +389,7 @@ def test_requests_that_got_no_answer_are_reported(
         for name, value in config.items():  # as Marker configures its service
             if hasattr(service, name):
                 setattr(service, name, value)
-        for _reply in replies:
+        for _ in replies:
             with contextlib.suppress(OSError):  # as Marker's processors do
                 service()
 
