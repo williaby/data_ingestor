@@ -30,7 +30,6 @@ _PUSHBUTTON = 1 << 16
 _PLAIN_ON_STATES = ("Yes", "On", "1")
 _BAD_BYTE = re.compile("[\udc80-\udcff]")  # a byte of a name that is not UTF-8, as MuPDF hands it over
 _PAGE_SIZE = (0, 0, 612, 792)  # what viewers take for a page that does not say how large it is
-_PARENTS = 64  # how far up a field's parents are searched for a value
 
 
 @dataclass(frozen=True)
@@ -67,7 +66,10 @@ def read_form_values(path: Path) -> list[FormValue]:
         return []
     with document:
         try:
-            return _read(document)
+            # Pages are laid out in a second copy: loading one adds drawings to some fields, which would change
+            # what is still to be read
+            with pymupdf.open(path, filetype="pdf") as layout:
+                return _read(document, layout)
         except Exception as exc:
             msg = f"cannot read the form values of {path.name}: {type(exc).__name__}"
             # No cause: the message may quote the document
@@ -102,16 +104,16 @@ def _open(path: Path) -> Any:
     return document
 
 
-def _read(document: Any) -> list[FormValue]:
+def _read(document: Any, layout: Any) -> list[FormValue]:
     pdf = mupdf.pdf_specifics(document.this)
     listed_groups: set[int] = set()  # radio groups with no drawing to say which button is chosen
     values: list[FormValue] = []
     for number in range(document.page_count):
-        values += _page_values(pdf, document, number, listed_groups)
+        values += _page_values(pdf, layout, number, listed_groups)
     return values
 
 
-def _page_values(pdf: Any, document: Any, number: int, listed_groups: set[int]) -> list[FormValue]:
+def _page_values(pdf: Any, layout: Any, number: int, listed_groups: set[int]) -> list[FormValue]:
     """The values of one page's fields, top to bottom."""
     try:
         page_object = mupdf.pdf_lookup_page_obj(pdf, number)
@@ -121,7 +123,7 @@ def _page_values(pdf: Any, document: Any, number: int, listed_groups: set[int]) 
         return []
     annots = mupdf.pdf_dict_gets(page_object, "Annots")
     # Loaded once, and only for a field that may show: loading lays out every field that has no drawing
-    page = cache(lambda: document[number])
+    page = cache(lambda: layout[number])
     found: list[FormValue] = []
     for index in range(mupdf.pdf_array_len(annots)):
         widget = mupdf.pdf_array_get(annots, index)
@@ -159,12 +161,15 @@ def _listed(
 
 def _holds_value(widget: Any) -> bool:
     """True unless a widget and the fields above it are plainly empty."""
-    node = widget
-    for _ in range(_PARENTS):  # bounded: the chain of parents may loop
+    node, seen = widget, set()
+    # The chain of parents may loop, so each is looked at once. One written inline has no number, and cannot
+    while mupdf.pdf_is_dict(node) and mupdf.pdf_to_num(node) not in seen:
         value = mupdf.pdf_dict_gets(node, "V")
         empty = mupdf.pdf_is_null(value) or mupdf.pdf_to_name(value) == "Off"
         if not empty and (not mupdf.pdf_is_string(value) or mupdf.pdf_to_text_string(value)):
             return True
+        if mupdf.pdf_to_num(node):
+            seen.add(mupdf.pdf_to_num(node))
         node = mupdf.pdf_dict_gets(node, "Parent")
     return False
 
@@ -176,7 +181,8 @@ def _hidden(pdf: Any, widget: Any) -> bool:
     layer = mupdf.pdf_dict_gets(widget, "OC")
     members = mupdf.pdf_dict_gets(layer, "OCGs")
     if (
-        mupdf.pdf_is_array(members)
+        mupdf.pdf_to_name(mupdf.pdf_dict_gets(layer, "Type")) == "OCMD"
+        and mupdf.pdf_is_array(members)
         and not mupdf.pdf_array_len(members)
         and mupdf.pdf_is_null(mupdf.pdf_dict_gets(layer, "VE"))
     ):
@@ -245,21 +251,53 @@ def _stored_tick(widget: Any, flags: int, listed_groups: set[int]) -> tuple[Any,
     states = _on_states(widget)
     if state in ("", "Off") or (states and state not in states):
         return widget, ""  # not ticked, or another button of the group is
-    if states or not flags & _RADIO:
-        return widget, state
-    # A radio group with no drawing to say which button is chosen is listed once, by the group
+    if not flags & _RADIO:
+        return widget, "" if _marked_unticked(widget) else state
+    # With no button drawn ticked, a radio field is listed once
     parent = mupdf.pdf_dict_gets(widget, "Parent")
-    group = mupdf.pdf_to_num(parent) or mupdf.pdf_to_num(widget)
-    if group in listed_groups:
+    field = parent if mupdf.pdf_is_dict(parent) and not _own_field(widget) else widget
+    number = mupdf.pdf_to_num(field)  # 0 if written inline, which leaves nothing to know it again by
+    if number in listed_groups:
         return widget, ""
-    listed_groups.add(group)
-    return parent if mupdf.pdf_is_dict(parent) else widget, state
+    if number:
+        listed_groups.add(number)
+    # A button's own tooltip names the choice only if no other button of the field has this state. Else the
+    # field is all that can be named without guessing
+    alone = sum(state in _on_states(button) for button in _buttons(widget)) == 1
+    return widget if states and alone else field, state
+
+
+def _marked_unticked(widget: Any) -> bool:
+    """True where a box with a list of export values is shown unticked, though its value says otherwise."""
+    # #CRITICAL: Data Integrity: unticking such a box, Chrome's viewer marks it /Off and leaves the value
+    # naming it. Without /Opt it clears the value, and a value set alone is then all that says it is ticked
+    # #VERIFY: tests/unit/test_pdf_forms.py::test_a_box_shown_unticked_is_not_listed_from_a_value_left_behind
+    if mupdf.pdf_is_null(mupdf.pdf_dict_gets_inheritable(widget, "Opt")):
+        return False
+    trailer = mupdf.pdf_trailer(mupdf.pdf_get_bound_document(widget))
+    if mupdf.pdf_to_bool(mupdf.pdf_dict_getp(trailer, "Root/AcroForm/NeedAppearances")):
+        return False  # a viewer draws the boxes again from their values
+    return all(
+        _on_states(button) and mupdf.pdf_to_name(mupdf.pdf_dict_gets(button, "AS")) == "Off"
+        for button in _buttons(widget)
+    )
+
+
+def _own_field(widget: Any) -> bool:
+    """True for a widget that is a field by itself, not one of the buttons of its parent's field."""
+    if not mupdf.pdf_is_string(mupdf.pdf_dict_gets(widget, "T")):
+        return False
+    # Some writers name each button. With no value of its own under a parent that holds one, it is still a button
+    parent = mupdf.pdf_dict_gets(widget, "Parent")
+    return not mupdf.pdf_is_null(mupdf.pdf_dict_gets(widget, "V")) or mupdf.pdf_is_null(
+        mupdf.pdf_dict_gets_inheritable(parent, "V"),
+    )
 
 
 def _buttons(widget: Any) -> list[Any]:
-    """The widgets of a button's field: the widget alone if it is named, else all of its parent's."""
+    """The widgets of a button's field: the widget alone if it is a field by itself, else all of its parent's."""
     kids = mupdf.pdf_dict_gets(mupdf.pdf_dict_gets(widget, "Parent"), "Kids")
-    if mupdf.pdf_is_string(mupdf.pdf_dict_gets(widget, "T")) or not mupdf.pdf_array_len(kids):
+    if _own_field(widget) or not mupdf.pdf_array_len(kids):
         return [widget]
     return [mupdf.pdf_array_get(kids, i) for i in range(mupdf.pdf_array_len(kids))]
 
@@ -291,17 +329,29 @@ def _texts(widget: Any, kind: str) -> list[str]:
         texts = [mupdf.pdf_field_value(widget)]
     if kind != "Ch":
         return texts
+    if mupdf.pdf_is_null(raw):
+        return []  # nothing chosen: not the words of a placeholder that exports nothing
     options = mupdf.pdf_dict_gets_inheritable(widget, "Opt")
-    # Where two choices export the same value, the places listed as selected say which is meant
+    choices = [_choice(mupdf.pdf_array_get(options, i)) for i in range(mupdf.pdf_array_len(options))]
+    # Where two choices export the same value, the places listed as selected say which are meant
     selected = mupdf.pdf_dict_gets_inheritable(widget, "I")
     places = [mupdf.pdf_to_int(mupdf.pdf_array_get(selected, i)) for i in range(mupdf.pdf_array_len(selected))]
-    labels: dict[str, str] = {}
-    for index in [*range(mupdf.pdf_array_len(options)), *places]:
-        option = mupdf.pdf_array_get(options, index)
-        if mupdf.pdf_is_array(option) and mupdf.pdf_array_len(option) == 2:
-            export = mupdf.pdf_to_text_string(mupdf.pdf_array_get(option, 0))
-            labels[export] = mupdf.pdf_to_text_string(mupdf.pdf_array_get(option, 1)) or export
+    picked = [choices[place] for place in places if 0 <= place < len(choices)]
+    if sorted(export for export, _ in picked) == sorted(texts):
+        return [label for _, label in picked]
+    # The places do not account for the values: each takes the words listed for it, a listed place first
+    labels = {export: label for export, label in choices if label != export}
+    labels.update(picked)
     return [labels.get(text, text) for text in texts]
+
+
+def _choice(option: Any) -> tuple[str, str]:
+    """A choice's export value and the words shown for it."""
+    if mupdf.pdf_is_array(option) and mupdf.pdf_array_len(option) == 2:
+        export = mupdf.pdf_to_text_string(mupdf.pdf_array_get(option, 0))
+        return export, mupdf.pdf_to_text_string(mupdf.pdf_array_get(option, 1)) or export
+    text = mupdf.pdf_to_text_string(option)
+    return text, text
 
 
 def _on_states(widget: Any) -> list[str]:
