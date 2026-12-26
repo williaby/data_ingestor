@@ -1997,13 +1997,18 @@ class TestPyMuPDF4LLMSaysWhatThePageSays:
 
     @pytest.mark.parametrize(
         ("left", "right"),
-        [(" \u05d0\u05d1", "\u05d2\u05d3"), (" \u0627\u0628", "\u062c\u062f"), ("\u0661 ", "\u0662")],
-        ids=["hebrew", "arabic", "arabic-digits"],
+        [
+            (" \u05d0\u05d1", "\u05d2\u05d3"),
+            (" \u0627\u0628", "\u062c\u062f"),
+            ("\u0661 ", "\u0662"),
+            ("Total", "\ufffd500"),
+        ],
+        ids=["hebrew", "arabic", "arabic-digits", "unmapped-glyph"],
     )
-    def test_right_to_left_spans_are_left_as_they_are(self, left: str, right: str) -> None:
-        """MuPDF reads them from right to left, so the space between two is at neither end looked at.
+    def test_spans_with_an_edge_that_cannot_be_read_are_left_as_they_are(self, left: str, right: str) -> None:
+        """A space may be there unseen: at the far end of right-to-left text, or as a glyph with no character.
 
-        A drawn page cannot make this: PyMuPDF puts each space in a span of its own.
+        A drawn page cannot make either: PyMuPDF puts each space in a span of its own.
         """
         spans = [
             {

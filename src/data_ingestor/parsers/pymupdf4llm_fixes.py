@@ -213,6 +213,7 @@ def _touch(left: dict[str, Any], right: dict[str, Any], run: str) -> bool:
     Raised and lowered text is not on the baseline. Digits are joined to a number only if set as it is, so that
     "$500" and a small note "1" do not read as "$5001", nor "$500." and a note "2" as "$500.2". Right-to-left text
     is left alone: its spans are read from right to left, so a space at their shared edge is at neither end looked at.
+    So is an edge the font gives no character for ("\ufffd"), as that glyph may be the space.
     A span the library turns into a list dash is not joined to what follows: "*" and "500" would read "-500".
     """
     before, after = left["text"][-1:], right["text"][:1]
@@ -226,6 +227,7 @@ def _touch(left: dict[str, Any], right: dict[str, Any], run: str) -> bool:
         and not (before.isspace() or after.isspace())
         and (alike or not (run.rstrip(".,)]%")[-1:].isdigit() and after.isdigit()))
         and not any(unicodedata.bidirectional(char) in _RIGHT_TO_LEFT for char in left["text"] + right["text"])
+        and "\ufffd" not in (left["text"][-1:], after)
         and not (left["char_flags"] ^ right["char_flags"]) & pymupdf.mupdf.FZ_STEXT_STRIKEOUT
         and left["color"] == right["color"]  # white text stays apart from what is shown
         and left["text"] not in _BULLETS  # its dash would join the item: "-500" reads as a negative amount
