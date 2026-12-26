@@ -1972,6 +1972,43 @@ class TestPyMuPDF4LLMSaysWhatThePageSays:
     """Values the default parser used to change or lose."""
 
     @pytest.mark.parametrize(
+        ("pieces", "kept"),
+        [
+            ([("Pay $500", "helv", 11), ("1", "helv", 6), (".", "helv", 11)], "$500 1."),
+            ([("Balance due: $500.", "helv", 11), ("2", "helv", 6), (" See note.", "helv", 11)], "$500. 2 See"),
+            ([("On lines 12,", "helv", 11), ("3", "helv", 6)], "12, 3"),
+            ([("Account", "helv", 11), (" ", "helv", 3.5), ("holder", "hebo", 11)], "Account **holder**"),
+        ],
+        ids=["note-then-period", "period-then-note", "comma-then-note", "tiny-space"],
+    )
+    def test_a_note_number_or_a_small_space_is_not_closed_up(
+        self,
+        tmp_path: Path,
+        pieces: list[tuple],
+        kept: str,
+    ) -> None:
+        _write_runs(tmp_path / "apart.pdf", [pieces])
+
+        assert kept in _parsed_text(tmp_path / "apart.pdf")
+
+    def test_two_linked_pieces_that_touch_keep_both_links(self, tmp_path: Path) -> None:
+        pdf = fitz.open()
+        page = pdf.new_page()
+        x = 72.0
+        for text, size, uri in (("Form1040", 11, "https://a.example/1040"), ("Guide", 10.5, "https://b.example/g")):
+            width = fitz.get_text_length(text, fontsize=size)
+            page.insert_text((x, 100), text, fontsize=size)
+            page.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(x, 88, x + width, 104), "uri": uri})
+            x += width
+        pdf.save(tmp_path / "links.pdf")
+        pdf.close()
+
+        text = _parsed_text(tmp_path / "links.pdf")
+
+        assert "(https://a.example/1040)" in text, text
+        assert "(https://b.example/g)" in text, text
+
+    @pytest.mark.parametrize(
         ("lines", "kept"),
         [
             (["Returned deposit 1,250.00-", "Service fee 35.00-"], ["1,250.00-", "35.00-"]),

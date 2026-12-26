@@ -22,10 +22,11 @@ from pymupdf import table
 
 # A private-use character that no PDF font is expected to map to. It keeps the library from removing a hyphen
 HYPHEN_MARK = "\U0010fff0"
-# Another, before a span that touches the one before it but is written in other markup
-_JOIN_MARK = "\U0010fff1"
-# The space pymupdf4llm writes before such a span, ahead of the markup that opens it
-_SPACE_BEFORE_JOIN = re.compile(r" ([*_`~\[]*)" + _JOIN_MARK)
+# Two more, before a span that touches the one before it: written in the same markup as that span, or in other markup
+_SAME_MARK = "\U0010fff1"
+_JOIN_MARK = "\U0010fff2"
+# The space pymupdf4llm writes before such a span, with the markup that closes the one before and opens this one
+_MARKED_SPACE = re.compile(rf"([*_`~]*) ([*_`~]*)(\[?)([{_SAME_MARK}{_JOIN_MARK}])")
 
 # Only characters that are bullets and nothing else. Boxes and dots can be a form's answer, ">" a threshold,
 # and a dagger or pilcrow a reference, so they stay as they are
@@ -52,7 +53,7 @@ def apply() -> None:
     def get_raw_lines(*args: Any, **kwargs: Any) -> Any:
         lines = read_lines(*args, **kwargs)
         _protect_hyphens(lines)
-        _join_touching(lines)
+        _join_touching(args[0] if args else kwargs["textpage"], lines)
         return lines
 
     def bracketed_cells(textpage: Any, cell: Any, markdown: bool = False) -> Any:
@@ -155,36 +156,51 @@ def _protect_hyphens(lines: list[Any]) -> None:
         spans[-1]["text"] = spans[-1]["text"].rstrip() + HYPHEN_MARK
 
 
-def _join_touching(lines: list[Any]) -> None:
-    """Keep the pieces of one word or amount together.
+def _join_touching(textpage: Any, lines: list[Any]) -> None:
+    """Mark the spans that are pieces of one word or amount, for ``without_marks`` to take out the space before them.
 
     pymupdf4llm joins touching spans only if their sizes and styles are equal, and puts a space between all others:
-    "D EFENDANT" for small capitals, "$1,234 .56" for small cents. Spans written in the same markup become one span;
-    the others are marked, for ``without_marks`` to take the space out.
+    "D EFENDANT" for small capitals, "$1,234 .56" for small cents. The spans stay separate, so each keeps its link.
     """
+    spaces: list[Any] | None = None
     for _, spans in lines:
-        for place in range(len(spans) - 1, 0, -1):
-            left, right = spans[place - 1], spans[place]
-            if not _touch(left, right):
-                continue
-            if _markup(left) == _markup(right):
-                left["text"] += right["text"]
-                left["bbox"] |= right["bbox"]
-                left["size"] = max(left["size"], right["size"])  # the larger one decides what is a heading
-                del spans[place]
-            else:
-                right["text"] = _JOIN_MARK + right["text"]
+        left: dict[str, Any] | None = None  # the span before
+        run = ""  # what that span reads together with the spans joined to it
+        for span in spans:
+            text = span["text"]
+            if left is not None and _touch(left, span, run):
+                spaces = _spaces(textpage) if spaces is None else spaces
+                if not any(_between(space, left["bbox"], span["bbox"]) for space in spaces):
+                    span["text"] = (_SAME_MARK if _markup(left) == _markup(span) else _JOIN_MARK) + text
+                    left, run = span, run + text
+                    continue
+            left, run = span, text
 
 
-def _touch(left: dict[str, Any], right: dict[str, Any]) -> bool:
+def _spaces(textpage: Any) -> list[Any]:
+    """Where the page's runs of white space are. The library drops a span that holds nothing else."""
+    return [
+        pymupdf.Rect(span["bbox"])
+        for block in textpage.extractDICT()["blocks"]
+        for line in block.get("lines", [])
+        for span in line["spans"]
+        if not span["text"].strip()
+    ]
+
+
+def _between(space: Any, left: Any, right: Any) -> bool:
+    return bool(space.x0 >= left.x1 - 0.5 and space.x1 <= right.x0 + 0.5 and space.y0 < left.y1 and space.y1 > left.y0)
+
+
+def _touch(left: dict[str, Any], right: dict[str, Any], run: str) -> bool:
     """Whether two neighbouring spans are one run of text on the page, with no space between them.
 
     # #CRITICAL: Data Integrity: joining what the page shows apart makes a wrong value
     # #VERIFY: tests/test_pdf_parsers.py::TestPyMuPDF4LLMSaysWhatThePageSays
 
     Only pieces MuPDF read as one line are joined: a form entry added after the page's text is usually in another.
-    Raised and lowered text is not on the baseline. Two digits are joined only if set alike, so that "$500" and a
-    small note "1" do not read as "$5001".
+    Raised and lowered text is not on the baseline. Digits are joined to a number only if set as it is, so that
+    "$500" and a small note "1" do not read as "$5001", nor "$500." and a note "2" as "$500.2".
     """
     before, after = left["text"][-1:], right["text"][:1]
     size = min(left["size"], right["size"])
@@ -195,7 +211,7 @@ def _touch(left: dict[str, Any], right: dict[str, Any]) -> bool:
         and abs(right["origin"][1] - left["origin"][1]) <= 0.05 * size
         and abs(right["bbox"].x0 - left["bbox"].x1) <= 0.1 * size  # the gap the library itself allows
         and not (before.isspace() or after.isspace())
-        and (alike or not (before.isdigit() and after.isdigit()))
+        and (alike or not (run.rstrip(".,")[-1:].isdigit() and after.isdigit()))
         and not (left["char_flags"] ^ right["char_flags"]) & pymupdf.mupdf.FZ_STEXT_STRIKEOUT
         and left["color"] == right["color"]  # white text stays apart from what is shown
         and left["text"] not in _BULLETS,  # its dash would join the item: "-500" reads as a negative amount
@@ -213,9 +229,19 @@ def _markup(span: dict[str, Any]) -> tuple[bool, ...]:
     )
 
 
+def _close_up(found: re.Match[str]) -> str:
+    """The markup left where a marked space was."""
+    closing, opening, link, mark = found.groups()
+    # The same markup goes on, so nothing closes and opens again
+    if mark == _SAME_MARK and opening and closing.endswith(opening[::-1]):
+        return closing[: -len(opening)] + link
+    return closing + opening + link
+
+
 def without_marks(markdown: str) -> str:
     """The Markdown of a page without the marks put into its lines, and without the spaces they mark."""
-    return _SPACE_BEFORE_JOIN.sub(r"\1", markdown).replace(_JOIN_MARK, "").replace(HYPHEN_MARK, "")
+    closed_up = _MARKED_SPACE.sub(_close_up, markdown)
+    return closed_up.replace(_SAME_MARK, "").replace(_JOIN_MARK, "").replace(HYPHEN_MARK, "")
 
 
 def note_start(text: str) -> int:
