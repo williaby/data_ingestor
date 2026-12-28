@@ -35,7 +35,7 @@ permissions:
 jobs:
   sbom:
     name: SBOM & Security
-    uses: ByronWilliamsCPA/.github/.github/workflows/python-sbom.yml@daee6ae560d8c22fa0bb45837b313e56f77e1532  # main
+    uses: ByronWilliamsCPA/.github/.github/workflows/python-sbom.yml@b01301ea53abcf6017c3927f9691de1ecb116234  # main
     with:
       python-version: '3.12'
       fail-on-vulnerabilities: true

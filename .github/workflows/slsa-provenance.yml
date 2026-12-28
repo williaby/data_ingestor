@@ -42,7 +42,7 @@ jobs:
 
     steps:
       - name: Harden the runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
 
@@ -102,7 +102,7 @@ jobs:
   slsa:
     name: SLSA Level 3
     needs: [build]
-    uses: ByronWilliamsCPA/.github/.github/workflows/python-slsa.yml@daee6ae560d8c22fa0bb45837b313e56f77e1532 # main
+    uses: ByronWilliamsCPA/.github/.github/workflows/python-slsa.yml@b01301ea53abcf6017c3927f9691de1ecb116234 # main
     with:
       base64-subjects: ${{ needs.build.outputs.hashes }}
       upload-assets: true
